@@ -1,21 +1,15 @@
 use super::TsNode;
 use super::body::BodyWalker;
+use super::imports::RustImportExtractor;
 use super::syntax;
 use crate::ast::item::{
-    ConditionalGuard, ExportBinding, ExportDecl, ExportOrigin, FieldDecl, FunctionDecl, FunctionRole, ImportDecl, ImportKind,
+    ConditionalGuard, ExportBinding, ExportDecl, FieldDecl, FunctionDecl, FunctionRole, ImportDecl,
     InterfaceImpl, ModuleDecl, ParamAccess, SubclassPolicy, TypeDecl, TypeKind, TypeRef,
     Visibility,
 };
 use crate::ast::{BarrelKind, FileAst, FileRole, ModulePath, SyntaxTree};
-use crate::diagnostic::Span;
 use crate::lang::common::FunctionHeader;
 use std::collections::HashSet;
-
-struct UseContext<'a> {
-    in_test_module: bool,
-    reexport_visibility: Option<Visibility>,
-    span: &'a Span,
-}
 
 pub(super) struct RustExtractor<'a> {
     tree: &'a SyntaxTree,
@@ -33,9 +27,16 @@ pub(super) struct RustExtractor<'a> {
 impl<'a> RustExtractor<'a> {
     pub(super) fn new(tree: &'a SyntaxTree, module_path: ModulePath) -> Self {
         Self {
-            tree, module_path, module_decls: Vec::new(), declared_modules: HashSet::new(),
-            imports: Vec::new(), exports: Vec::new(), types: Vec::new(),
-            interface_impls: Vec::new(), functions: Vec::new(), top_level_idents: Vec::new(),
+            tree,
+            module_path,
+            module_decls: Vec::new(),
+            declared_modules: HashSet::new(),
+            imports: Vec::new(),
+            exports: Vec::new(),
+            types: Vec::new(),
+            interface_impls: Vec::new(),
+            functions: Vec::new(),
+            top_level_idents: Vec::new(),
         }
     }
 
@@ -88,7 +89,16 @@ impl<'a> RustExtractor<'a> {
                     continue;
                 }
                 "line_comment" | "block_comment" => continue,
-                "use_declaration" => self.extract_use(&child, item_in_test),
+                "use_declaration" => {
+                    let (imports, exports) = RustImportExtractor::new(
+                        self.tree,
+                        &self.module_path,
+                        &self.declared_modules,
+                    )
+                    .extract_use(&child, item_in_test);
+                    self.imports.extend(imports);
+                    self.exports.extend(exports);
+                }
                 "struct_item" => {
                     if let Some(ty) = self.extract_struct(&child, &pending_attrs, item_in_test) {
                         self.types.push(ty);
@@ -127,176 +137,6 @@ impl<'a> RustExtractor<'a> {
             }
             pending_attrs.clear();
             pending_has_cfg_test = false;
-        }
-    }
-
-    fn extract_use(&mut self, node: &TsNode<'a>, in_test_module: bool) {
-        if let Some(arg) = node.field("argument") {
-            let span = self.tree.node_span(node);
-            let vis = syntax::extract_visibility(node);
-            let ctx = UseContext {
-                in_test_module,
-                reexport_visibility: (!in_test_module && vis.is_externally_visible())
-                    .then_some(vis),
-                span: &span,
-            };
-            let mut prefix = Vec::new();
-            self.collect_use_tree(&arg, &mut prefix, &ctx);
-        }
-    }
-
-    fn record_import(
-        &mut self,
-        raw_segments: Vec<String>,
-        kind: ImportKind,
-        symbol: String,
-        alias: Option<String>,
-        ctx: &UseContext<'_>,
-    ) {
-        let resolved_module = syntax::resolve_rust_import_module(
-            &self.module_path,
-            &self.declared_modules,
-            &raw_segments,
-            ctx.in_test_module,
-        );
-        let origin =
-            syntax::classify_import_origin(&raw_segments, resolved_module.as_ref(), &symbol);
-        let module_segments = match &resolved_module {
-            Some(resolved) => resolved.segments().to_vec(),
-            None => raw_segments,
-        };
-        let normalized_symbol = if symbol == "self" {
-            String::new()
-        } else {
-            symbol
-        };
-
-        if let Some(reexport_vis) = ctx.reexport_visibility
-            && let Some(src_mod) = resolved_module.clone()
-        {
-            if kind == ImportKind::Wildcard {
-                self.exports.push(ExportDecl {
-                    source_module: Some(src_mod),
-                    symbol: String::new(),
-                    exported_name: String::new(),
-                    is_default: false,
-                    is_wildcard: true,
-                    visibility: reexport_vis,
-                    origin: ExportOrigin::DirectInternal,
-                    span: ctx.span.clone(),
-                });
-            } else if !normalized_symbol.is_empty() {
-                let exported_name = alias.clone().unwrap_or_else(|| normalized_symbol.clone());
-                self.exports.push(ExportDecl {
-                    source_module: Some(src_mod),
-                    symbol: normalized_symbol.clone(),
-                    exported_name,
-                    is_default: false,
-                    is_wildcard: false,
-                    visibility: reexport_vis,
-                    origin: ExportOrigin::DirectInternal,
-                    span: ctx.span.clone(),
-                });
-            }
-        }
-
-        self.imports.push(ImportDecl {
-            resolved_module,
-            module_segments,
-            kind,
-            symbol: normalized_symbol,
-            alias,
-            in_test_module: ctx.in_test_module,
-            bypasses_visibility: false,
-            origin,
-            span: ctx.span.clone(),
-        });
-    }
-
-    fn collect_use_tree(
-        &mut self,
-        node: &TsNode<'a>,
-        prefix: &mut Vec<String>,
-        ctx: &UseContext<'_>,
-    ) {
-        match node.kind().as_ref() {
-            "identifier" => {
-                let symbol = node.text().into_owned();
-                if symbol == "self" {
-                    let mut segs = prefix.clone();
-                    if let Some(mod_sym) = segs.pop() {
-                        if segs.is_empty() && self.declared_modules.contains(&mod_sym) {
-                            segs.push(String::from("self"));
-                        }
-                        self.record_import(segs, ImportKind::Named, mod_sym, None, ctx);
-                    }
-                } else {
-                    self.record_import(prefix.clone(), ImportKind::Named, symbol, None, ctx);
-                }
-            }
-            "scoped_identifier" => {
-                let text = node.text();
-                let mut segs = prefix.clone();
-                segs.extend(text.split("::").filter(|s| !s.is_empty()).map(String::from));
-                if let Some(symbol) = segs.pop() {
-                    self.record_import(segs, ImportKind::Named, symbol, None, ctx);
-                }
-            }
-            "use_as_clause" => {
-                let alias = node.field("alias").map(|n| n.text().into_owned());
-                if let Some(path) = node.field("path") {
-                    let text = path.text();
-                    let mut segs = prefix.clone();
-                    segs.extend(text.split("::").filter(|s| !s.is_empty()).map(String::from));
-                    if let Some(mut symbol) = segs.pop() {
-                        if symbol == "self" {
-                            let Some(parent_sym) = segs.pop() else { return };
-                            symbol = parent_sym;
-                        }
-                        if segs.is_empty() && self.declared_modules.contains(&symbol) {
-                            segs.push(String::from("self"));
-                        }
-                        self.record_import(segs, ImportKind::Named, symbol, alias, ctx);
-                    }
-                }
-            }
-            "use_wildcard" => {
-                let text = node.text();
-                let path_part = text.trim().trim_end_matches('*').trim_end_matches("::");
-                let mut segs = prefix.clone();
-                segs.extend(
-                    path_part
-                        .split("::")
-                        .filter(|s| !s.is_empty())
-                        .map(String::from),
-                );
-                if !(ctx.in_test_module && segs.len() == 1 && segs[0] == "super") {
-                    self.record_import(segs, ImportKind::Wildcard, "*".to_string(), None, ctx);
-                }
-            }
-            "scoped_use_list" => {
-                let saved_len = prefix.len();
-                if let Some(path) = node.field("path") {
-                    let text = path.text();
-                    prefix.extend(text.split("::").filter(|s| !s.is_empty()).map(String::from));
-                }
-                if let Some(list) = node.field("list") {
-                    for child in list.children() {
-                        if child.is_named() {
-                            self.collect_use_tree(&child, prefix, ctx);
-                        }
-                    }
-                }
-                prefix.truncate(saved_len);
-            }
-            "use_list" => {
-                for child in node.children() {
-                    if child.is_named() {
-                        self.collect_use_tree(&child, prefix, ctx);
-                    }
-                }
-            }
-            _ => {}
         }
     }
 
@@ -459,7 +299,14 @@ impl<'a> RustExtractor<'a> {
         let interface_name = node
             .field("trait")
             .and_then(|t| syntax::extract_base_type(&t).0)
-            .map(|tr| syntax::normalize_rust_type_ref(&self.module_path, &self.declared_modules, tr, in_test_module));
+            .map(|tr| {
+                syntax::normalize_rust_type_ref(
+                    &self.module_path,
+                    &self.declared_modules,
+                    tr,
+                    in_test_module,
+                )
+            });
         let is_interface_impl = node.field("trait").is_some();
         let owner_type = node
             .field("type")
@@ -470,7 +317,14 @@ impl<'a> RustExtractor<'a> {
         let impl_target = node
             .field("type")
             .and_then(|t| syntax::extract_impl_target_type(&t))
-            .map(|tr| syntax::normalize_rust_type_ref(&self.module_path, &self.declared_modules, tr, in_test_module));
+            .map(|tr| {
+                syntax::normalize_rust_type_ref(
+                    &self.module_path,
+                    &self.declared_modules,
+                    tr,
+                    in_test_module,
+                )
+            });
 
         if let (Some(iface), Some(target_type)) = (&interface_name, impl_target) {
             self.interface_impls.push(InterfaceImpl {
@@ -557,7 +411,7 @@ impl<'a> RustExtractor<'a> {
             .field("return_type")
             .and_then(|t| syntax::extract_base_type(&t).0);
 
-        let body = BodyWalker::new(self.tree).extract(node.field("body"));
+        let body = BodyWalker::new(self.tree).extract(node.field("body"), attrs);
         Some(body.into_function_decl(
             FunctionHeader {
                 name,

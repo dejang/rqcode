@@ -135,6 +135,14 @@ pub struct SimilarityConfig {
     pub min_tokens: usize,
     /// Minimum distinct structural kinds / operators / callees (`TKS`) required for eligibility.
     pub min_distinct_kinds: usize,
+    /// When `true`, AST `overlapping-tests` spares test pairs whose boundary-literal sequences differ.
+    pub boundary_aware_tests: bool,
+    /// When `true`, `overlapping-tests` also detects redundant tests via behavioral test signatures.
+    pub behavioral_test_overlap: bool,
+    /// Maximum character length for shape-based behavioral string matching; longer strings match verbatim.
+    pub behavioral_string_shape_max_len: usize,
+    /// Maximum transitive call depth walked inside production SUTs to collect threshold and string context.
+    pub behavioral_sut_depth: usize,
     pub severity: Severity,
 }
 
@@ -147,6 +155,10 @@ impl Default for SimilarityConfig {
             test_threshold: 0.88,
             min_tokens: eligibility.min_nodes,
             min_distinct_kinds: eligibility.min_distinct_kinds,
+            boundary_aware_tests: true,
+            behavioral_test_overlap: true,
+            behavioral_string_shape_max_len: 48,
+            behavioral_sut_depth: 2,
             severity: Severity::Error,
         }
     }

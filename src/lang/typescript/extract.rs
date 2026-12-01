@@ -499,7 +499,7 @@ impl<'a> TypeScriptExtractor<'a> {
             let ctx = self.body_ctx();
             let extracted =
                 TsMemberExtractor::new(&ctx).extract_callable_params(node, prop_type_hint);
-            let body = TsBodyWalker::new(&ctx).extract_with_seeds(
+            let body = TsBodyWalker::new(&ctx, role.is_test_code()).extract_with_seeds(
                 node.field("body"),
                 extracted.local_bindings,
                 &extracted.default_exprs,

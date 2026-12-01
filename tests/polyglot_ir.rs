@@ -1,8 +1,8 @@
 use rqcode::ast::codebase::Codebase;
 use rqcode::ast::item::{
-    ConditionalGuard, ExportBinding, ExportDecl, ExportOrigin, FunctionCouplingFacts, FunctionDecl, FunctionRole, ImportDecl,
-    ImportKind, ImportOrigin, ParamAccess, ParamDecl, SubclassPolicy, TypeDecl, TypeKind, TypeRef,
-    Visibility,
+    ConditionalGuard, ExportBinding, ExportDecl, ExportOrigin, FunctionCouplingFacts, FunctionDecl,
+    FunctionRole, ImportDecl, ImportKind, ImportOrigin, ParamAccess, ParamDecl, SubclassPolicy,
+    TypeDecl, TypeKind, TypeRef, Visibility,
 };
 use rqcode::ast::similarity::NormalizedTree;
 use rqcode::ast::{BarrelKind, FileAst, FileRole, ModulePath, SyntaxTree};
@@ -44,7 +44,7 @@ fn make_fn_with_param(
         interface_name: None,
         self_receiver: None,
         visibility: Visibility::Public,
-            explicit_visibility: false,
+        explicit_visibility: false,
         export_binding: ExportBinding::Standard,
         is_lifecycle: false,
         role: FunctionRole::Production,
@@ -64,6 +64,7 @@ fn make_fn_with_param(
         referenced_idents: Vec::new(),
         scoped_ident_refs: Vec::new(),
         coupling: FunctionCouplingFacts::default(),
+        behavior: rqcode::ast::item::FunctionBehaviorFacts::default(),
         span: Span::new(file, 5, 1, 7, 2),
     }
 }
@@ -76,7 +77,7 @@ fn make_import(module: &ModulePath, kind: ImportKind, symbol: &str, line: usize)
         symbol: symbol.to_string(),
         alias: None,
         in_test_module: false,
-            bypasses_visibility: false,
+        bypasses_visibility: false,
         origin: ImportOrigin::Project,
         span: Span::new("src/service.ts", line, 1, line, 40),
     }
@@ -92,8 +93,8 @@ fn make_file(rel: &str, module: &[&str], sep: &'static str) -> (SyntaxTree, File
         language: spec.id(),
         member_separator: sep,
         role: FileRole::Module,
-            barrel_kind: BarrelKind::None,
-            module_decls: Vec::new(),
+        barrel_kind: BarrelKind::None,
+        module_decls: Vec::new(),
         imports: Vec::new(),
         exports: Vec::new(),
         types: Vec::new(),
@@ -123,16 +124,19 @@ fn resolves_default_namespace_and_barrel_reexports_and_formats_member_separator(
     f2.types = vec![make_type("Order", "src/legacy/order.ts", false)];
 
     let (t3, mut f3) = make_file("src/models/index.ts", &["src", "models"], ".");
-    let reexport = |symbol: &str, exported: &str, is_default: bool, is_wildcard: bool, line: usize| ExportDecl {
-        source_module: Some(order_mod.clone()),
-        symbol: symbol.to_string(),
-        exported_name: exported.to_string(),
-        is_default,
-        is_wildcard,
-        visibility: Visibility::Public,
-        origin: ExportOrigin::DirectInternal,
-        span: Span::new("src/models/index.ts", line, 1, line, 40),
-    };
+    let reexport =
+        |symbol: &str, exported: &str, is_default: bool, is_wildcard: bool, line: usize| {
+            ExportDecl {
+                source_module: Some(order_mod.clone()),
+                symbol: symbol.to_string(),
+                exported_name: exported.to_string(),
+                is_default,
+                is_wildcard,
+                visibility: Visibility::Public,
+                origin: ExportOrigin::DirectInternal,
+                span: Span::new("src/models/index.ts", line, 1, line, 40),
+            }
+        };
     f3.exports = vec![
         reexport("", "", false, true, 1),
         reexport("Order", "CustomerOrder", false, false, 2),

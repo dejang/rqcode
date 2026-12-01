@@ -215,9 +215,13 @@ impl<'a> SurfaceBuilder<'a> {
             return HashSet::new();
         }
         let mut candidates: HashSet<LanguageId> = self.lib_root_languages.clone();
-        let barrel_mods: HashSet<&ModulePath> = barrels.iter().map(BarrelBoundary::barrel_module).collect();
+        let barrel_mods: HashSet<&ModulePath> =
+            barrels.iter().map(BarrelBoundary::barrel_module).collect();
         for file in self.files {
-            if !file.is_test_file() && file.is_directory_barrel() && barrel_mods.contains(&file.module_path) {
+            if !file.is_test_file()
+                && file.is_directory_barrel()
+                && barrel_mods.contains(&file.module_path)
+            {
                 candidates.insert(file.language);
             }
         }
@@ -389,7 +393,8 @@ impl<'a> SurfaceBuilder<'a> {
             }
             let mut has_internal_reexport = false;
             for exp in &file.exports {
-                let is_direct = exp.origin == ExportOrigin::DirectInternal && exp.source_module.is_some();
+                let is_direct =
+                    exp.origin == ExportOrigin::DirectInternal && exp.source_module.is_some();
                 let is_bound = exp.origin == ExportOrigin::ImportedBinding
                     && internal_imported.contains(exp.symbol.as_str());
                 if is_direct || is_bound {

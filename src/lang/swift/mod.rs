@@ -1,4 +1,6 @@
+mod behavior;
 mod body;
+mod calls;
 mod coupling;
 mod expr;
 mod extract;

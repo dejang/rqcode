@@ -176,7 +176,7 @@ impl<'a, 'b> TsMemberExtractor<'a, 'b> {
         } else {
             FunctionRole::Production
         };
-        let body = TsBodyWalker::new(self.ctx).extract_with_seeds(
+        let body = TsBodyWalker::new(self.ctx, role.is_test_code()).extract_with_seeds(
             node.field("body"),
             extracted.local_bindings,
             &extracted.default_exprs,

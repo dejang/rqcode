@@ -93,6 +93,7 @@ fn non_rust_language_uses_generic_field_init_noun_in_test_coupling() {
             referenced_idents: Vec::new(),
             scoped_ident_refs: Vec::new(),
             coupling: FunctionCouplingFacts::default(),
+            behavior: rqcode::ast::item::FunctionBehaviorFacts::default(),
             span: Span::new("src/vault.ts", 5, 1, 7, 2),
         }],
         top_level_idents: Vec::new(),

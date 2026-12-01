@@ -1,3 +1,4 @@
+mod behavior;
 mod body;
 mod components;
 mod conventions;

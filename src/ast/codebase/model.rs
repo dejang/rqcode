@@ -59,6 +59,7 @@ pub struct IndexedFunc {
     pub resolved_constructions: Vec<TypeId>,
     pub resolved_local_types: HashMap<String, TypeId>,
     pub resolved_call_receivers: Vec<Option<TypeId>>,
+    pub resolved_callees: Vec<Option<FuncId>>,
     pub resolved_field_accesses: Vec<Option<TypeId>>,
     pub resolved_field_inits: Vec<ResolvedFieldInit>,
     pub resolved_escape_targets: Vec<Option<TypeId>>,

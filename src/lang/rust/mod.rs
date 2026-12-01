@@ -1,5 +1,9 @@
+mod behavior;
 mod body;
+mod coupling;
+mod expr;
 mod extract;
+mod imports;
 mod macro_tokens;
 mod normalize;
 mod syntax;

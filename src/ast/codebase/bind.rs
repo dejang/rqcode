@@ -71,9 +71,7 @@ impl ReturnTypeIndex {
         is_test_caller: bool,
     ) -> Option<TypeId> {
         let key = (file_id, name.to_string());
-        if is_test_caller
-            && let Some(&tid) = self.test_in_file.get(&key)
-        {
+        if is_test_caller && let Some(&tid) = self.test_in_file.get(&key) {
             return Some(tid);
         }
         self.prod_in_file
@@ -218,6 +216,7 @@ impl<'a> FunctionBinder<'a> {
             resolved_constructions,
             resolved_local_types,
             resolved_call_receivers: Vec::new(),
+            resolved_callees: Vec::new(),
             resolved_field_accesses: Vec::new(),
             resolved_field_inits,
             resolved_escape_targets: Vec::new(),
@@ -246,7 +245,8 @@ impl<'a> FunctionBinder<'a> {
                 match candidate {
                     Some(inferred_ty) => {
                         let already_inferred = inferred_params.contains(&(target_id, param_idx));
-                        if !already_inferred && target.resolved_local_types.contains_key(&param_name)
+                        if !already_inferred
+                            && target.resolved_local_types.contains_key(&param_name)
                         {
                             continue;
                         }
@@ -428,7 +428,6 @@ impl<'a> FunctionBinder<'a> {
         }
     }
 
-
     pub(super) fn resolve_interface_impls(
         &self,
         files: &[FileAst],
@@ -442,9 +441,9 @@ impl<'a> FunctionBinder<'a> {
             let is_test_file = file.is_test_file();
             for imp in &file.interface_impls {
                 let scope_mod = imp.module_path.as_ref().unwrap_or(&file.module_path);
-                let target_id = self
-                    .resolver
-                    .resolve_type_ref(file_id, scope_mod, None, &imp.target_type);
+                let target_id =
+                    self.resolver
+                        .resolve_type_ref(file_id, scope_mod, None, &imp.target_type);
                 let interface_id = self
                     .resolver
                     .resolve_type_ref(file_id, scope_mod, target_id, &imp.interface_name)

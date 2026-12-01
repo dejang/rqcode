@@ -1,8 +1,8 @@
 use super::members::{MemberContext, SwiftTypeIndex, qualify_name, subscript_body_node};
 use super::{SwiftConventions, SwiftNode, coupling, expr, syntax};
 use crate::ast::item::{
-    ConditionalGuard, ExportBinding, ExportDecl, FieldDecl, FunctionDecl, ImportDecl, InterfaceImpl,
-    SubclassPolicy, TypeDecl, TypeKind, Visibility,
+    ConditionalGuard, ExportBinding, ExportDecl, FieldDecl, FunctionDecl, ImportDecl,
+    InterfaceImpl, SubclassPolicy, TypeDecl, TypeKind, Visibility,
 };
 use crate::ast::{BarrelKind, FileAst, FileRole, ModulePath, SyntaxTree};
 

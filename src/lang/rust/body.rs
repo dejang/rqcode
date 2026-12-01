@@ -1,11 +1,15 @@
 use super::TsNode;
-use super::macro_tokens::{MacroTokenData, MacroTokenScanner};
+use super::behavior::{self, RustBehavior};
+use super::coupling;
+use super::expr;
+use super::macro_tokens::MacroTokenScanner;
 use super::normalize::RustNormalizeDialect;
 use super::syntax;
 use crate::ast::SyntaxTree;
 use crate::ast::item::{
     CallKind, CallReceiver, CallSite, FieldAccess, FieldInit, LocalBinding, TypeRef,
 };
+use crate::diagnostic::Span;
 use crate::lang::common::{self, AccessMode, BodyAccumulator, BodyMetadataWalker, MemberFieldSpec};
 
 pub(super) use crate::lang::common::ExtractedBody;
@@ -33,7 +37,8 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
-    pub(super) fn extract(self, body: Option<TsNode<'a>>) -> ExtractedBody {
+    pub(super) fn extract(mut self, body: Option<TsNode<'a>>, attrs: &[String]) -> ExtractedBody {
+        RustBehavior::new(self.acc.behavior_mut()).extract_should_panic_outcomes(attrs);
         common::extract_body_with_dialect(self, RustNormalizeDialect, body)
     }
 
@@ -74,7 +79,9 @@ impl<'a> BodyWalker<'a> {
                     self_kind: Some("self"),
                     is_transparent: |kind| kind == "parenthesized_expression",
                 };
-                let fallback_ty = node.field("value").and_then(|v| infer_expr_origin(&v).0);
+                let fallback_ty = node
+                    .field("value")
+                    .and_then(|v| expr::infer_expr_origin(&v).0);
                 if let Some((raw_value, recorded)) =
                     self.acc
                         .record_ident_field_access(self.tree, node, spec, mode, fallback_ty)
@@ -105,8 +112,15 @@ impl<'a> BodyWalker<'a> {
             "struct_pattern" => self.record_struct_pattern(node),
             "tuple_struct_pattern" => self.record_tuple_struct_pattern(node),
             "let_declaration" => self.record_local_binding(node),
-            "macro_invocation" => self.record_macro_invocation(node),
-            _ => {}
+            "macro_invocation" => {
+                self.record_macro_invocation(node);
+                return;
+            }
+            _ => {
+                if RustBehavior::new(self.acc.behavior_mut()).inspect_body_node(node) {
+                    return;
+                }
+            }
         }
 
         if node.is_leaf() {
@@ -126,10 +140,36 @@ impl<'a> BodyWalker<'a> {
         }
     }
 
+    fn record_scoped_domain_symbol(&mut self, node: &TsNode<'a>) {
+        let base = if node.kind() == "generic_type" {
+            let Some(ty) = node.field("type") else {
+                return;
+            };
+            ty
+        } else {
+            node.clone()
+        };
+        if let Some((prefix, sym)) = syntax::split_scoped_path(&base)
+            && sym.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+            && let Some(owner) = prefix.last()
+        {
+            if owner == "Option" && sym == "None" {
+                self.acc.behavior_mut().record_null();
+            } else if owner.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                && !matches!(owner.as_str(), "Option" | "Result")
+            {
+                self.acc
+                    .behavior_mut()
+                    .record_domain_symbol(format!("{owner}::{sym}"));
+            }
+        }
+    }
+
     fn record_scoped_ident(&mut self, node: &TsNode<'a>) {
         if let Some(name) = node.field("name") {
             self.acc.push_scoped_ident_ref(name.text().into_owned());
         }
+        self.record_scoped_domain_symbol(node);
         if let Some((prefix, sym)) = syntax::split_scoped_path(node)
             && prefix.len() >= 2
             && prefix[0] == "std"
@@ -137,7 +177,12 @@ impl<'a> BodyWalker<'a> {
                 "fs" | "process" | "env" => true,
                 "net" => !matches!(
                     sym.as_str(),
-                    "IpAddr" | "Ipv4Addr" | "Ipv6Addr" | "SocketAddr" | "SocketAddrV4" | "SocketAddrV6"
+                    "IpAddr"
+                        | "Ipv4Addr"
+                        | "Ipv6Addr"
+                        | "SocketAddr"
+                        | "SocketAddrV4"
+                        | "SocketAddrV6"
                 ),
                 _ => false,
             }
@@ -147,27 +192,27 @@ impl<'a> BodyWalker<'a> {
     }
 
     fn record_macro_invocation(&mut self, node: &TsNode<'a>) {
-        if let Some(hook) = super::macro_tokens::detect_cfg_test_hook(self.tree, node) {
+        if let Some(hook) = coupling::detect_cfg_test_hook(self.tree, node) {
             self.acc.coupling_mut().test_hooks.push(hook);
         }
-        self.acc.coupling_mut().repr_assertions.extend(
-            super::macro_tokens::detect_debug_repr_assertions(self.tree, node),
-        );
+        self.acc
+            .coupling_mut()
+            .repr_assertions
+            .extend(coupling::detect_debug_repr_assertions(self.tree, node));
+        let macro_node = node.field("macro");
+        if let Some(mac) = macro_node.as_ref() {
+            self.walk_call_callee(mac);
+        }
+        let macro_name = macro_node
+            .map(|n| n.text().into_owned())
+            .unwrap_or_default();
+        let macro_base = macro_name.trim().rsplit("::").next().unwrap_or("");
+        let in_assert = behavior::is_assert_macro(macro_base);
         if let Some(tt) = node.children().find(|c| c.kind() == "token_tree") {
-            let MacroTokenData {
-                field_accesses,
-                calls,
-                constructed_types,
-                field_inits,
-                scoped_ident_refs,
-            } = MacroTokenScanner::new(self.tree).scan_token_tree(&tt);
-            self.acc.extend_macro_data(
-                field_accesses,
-                calls,
-                constructed_types,
-                field_inits,
-                scoped_ident_refs,
-            );
+            RustBehavior::new(self.acc.behavior_mut()).classify_macro_invocation(macro_base, &tt);
+            let fragment =
+                MacroTokenScanner::new(self.tree, in_assert).scan_token_tree(macro_base, &tt);
+            self.acc.extend_macro_data(fragment);
         }
     }
 
@@ -178,6 +223,12 @@ impl<'a> BodyWalker<'a> {
             "field_expression" => {
                 for child in node.children() {
                     self.walk(&child, AccessMode::Read);
+                }
+            }
+            "scoped_identifier" => {
+                self.record_scoped_ident(node);
+                for child in node.children() {
+                    self.walk_call_callee(&child);
                 }
             }
             "generic_function" => {
@@ -198,12 +249,9 @@ impl<'a> BodyWalker<'a> {
         let Some(name_node) = node.field("name") else {
             return;
         };
+        self.record_scoped_domain_symbol(&name_node);
         let raw_name = name_node.text();
-        let ty_name = raw_name
-            .split("::<")
-            .next()
-            .unwrap_or(raw_name.as_ref())
-            .trim();
+        let ty_name = expr::strip_turbofish(&raw_name);
         if ty_name.is_empty() {
             return;
         }
@@ -240,8 +288,9 @@ impl<'a> BodyWalker<'a> {
         let Some(ty_node) = node.field("type") else {
             return;
         };
+        self.record_scoped_domain_symbol(&ty_node);
         let raw_ty = ty_node.text();
-        let ty_name = strip_turbofish(&raw_ty);
+        let ty_name = expr::strip_turbofish(&raw_ty);
         if ty_name.is_empty() {
             return;
         }
@@ -281,9 +330,10 @@ impl<'a> BodyWalker<'a> {
         let Some(ty_node) = node.field("type") else {
             return;
         };
+        self.record_scoped_domain_symbol(&ty_node);
         let ty_range = ty_node.range();
         let raw_ty = ty_node.text();
-        let ty_name = strip_turbofish(&raw_ty);
+        let ty_name = expr::strip_turbofish(&raw_ty);
         if ty_name.is_empty() {
             return;
         }
@@ -336,7 +386,7 @@ impl<'a> BodyWalker<'a> {
         }
 
         if let Some(val) = node.field("value") {
-            let (type_name, init_receiver, init_callee) = infer_expr_origin(&val);
+            let (type_name, init_receiver, init_callee) = expr::infer_expr_origin(&val);
             if type_name.is_some() || init_callee.is_some() {
                 self.acc.push_local_binding(LocalBinding {
                     name,
@@ -366,7 +416,7 @@ impl<'a> BodyWalker<'a> {
             .map(|args| {
                 args.children()
                     .filter(TsNode::is_named)
-                    .map(|arg| extract_expr_receiver(&arg))
+                    .map(|arg| expr::extract_expr_receiver(&arg))
                     .collect()
             })
             .unwrap_or_default();
@@ -378,6 +428,7 @@ impl<'a> BodyWalker<'a> {
                     callee: func_node.text().into_owned(),
                     receiver: None,
                     arg_receivers,
+                    is_assertion: false,
                     span,
                 });
             }
@@ -391,7 +442,7 @@ impl<'a> BodyWalker<'a> {
                         CallReceiver::SelfInstance
                     } else if v.kind() == "identifier" {
                         CallReceiver::Named(v.text().into_owned())
-                    } else if let (Some(ty), _, _) = infer_expr_origin(&v) {
+                    } else if let (Some(ty), _, _) = expr::infer_expr_origin(&v) {
                         match ty {
                             TypeRef::SelfType => CallReceiver::SelfType,
                             TypeRef::Named(name) => CallReceiver::Named(name),
@@ -406,159 +457,58 @@ impl<'a> BodyWalker<'a> {
                         callee,
                         receiver,
                         arg_receivers,
+                        is_assertion: false,
                         span,
                     });
                 }
             }
-            "scoped_identifier" => {
-                if let Some((prefix, callee)) = syntax::split_scoped_path(&func_node) {
-                    if prefix.len() == 1 && matches!(prefix[0].as_str(), "super" | "self") {
-                        self.acc.push_call(CallSite {
-                            kind: CallKind::SameModule,
-                            callee,
-                            receiver: None,
-                            arg_receivers,
-                            span,
-                        });
-                        return;
-                    }
-                    let normalized: Vec<&str> = prefix
-                        .iter()
-                        .map(String::as_str)
-                        .filter(|&s| s != "self" && s != "super")
-                        .collect();
-                    let ty_path = normalized.join("::");
-                    if let Some(&maybe_type) = normalized.last()
-                        && maybe_type
-                            .chars()
-                            .next()
-                            .is_some_and(|c| c.is_ascii_uppercase())
-                    {
-                        self.acc
-                            .push_constructed_type(syntax::rust_type_ref(ty_path.as_str()));
-                    }
-                    self.acc.push_call(CallSite {
-                        kind: CallKind::Scoped,
-                        callee,
-                        receiver: syntax::rust_scoped_receiver(ty_path),
-                        arg_receivers,
-                        span,
-                    });
-                }
-            }
+            "scoped_identifier" => self.record_scoped_call(&func_node, arg_receivers, span),
             _ => {}
         }
     }
-}
 
-fn strip_turbofish(raw: &str) -> &str {
-    raw.split("::<").next().unwrap_or(raw).trim()
-}
-
-fn extract_expr_receiver(node: &TsNode<'_>) -> Option<CallReceiver> {
-    match node.kind().as_ref() {
-        "reference_expression" => node.field("value").and_then(|v| extract_expr_receiver(&v)),
-        "parenthesized_expression" | "try_expression" | "await_expression" => node
-            .children()
-            .find(TsNode::is_named)
-            .and_then(|c| extract_expr_receiver(&c)),
-        "self" => Some(CallReceiver::SelfInstance),
-        "identifier" => Some(CallReceiver::Named(node.text().into_owned())),
-        _ => match infer_expr_origin(node).0 {
-            Some(TypeRef::SelfType) => Some(CallReceiver::SelfType),
-            Some(TypeRef::Named(name)) => Some(CallReceiver::Named(name)),
-            None => None,
-        },
-    }
-}
-
-fn infer_expr_origin(node: &TsNode<'_>) -> (Option<TypeRef>, Option<CallReceiver>, Option<String>) {
-    match node.kind().as_ref() {
-        "reference_expression" => node
-            .field("value")
-            .map_or((None, None, None), |v| infer_expr_origin(&v)),
-        "try_expression" | "parenthesized_expression" | "await_expression" => node
-            .children()
-            .find(TsNode::is_named)
-            .map_or((None, None, None), |c| infer_expr_origin(&c)),
-        "identifier" => {
-            let text = node.text();
-            if text.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
-                (Some(syntax::rust_type_ref(text.into_owned())), None, None)
-            } else {
-                (None, None, None)
-            }
+    fn record_scoped_call(
+        &mut self,
+        func_node: &TsNode<'a>,
+        arg_receivers: Vec<Option<CallReceiver>>,
+        span: Span,
+    ) {
+        let Some((prefix, callee)) = syntax::split_scoped_path(func_node) else {
+            return;
+        };
+        if prefix.len() == 1 && matches!(prefix[0].as_str(), "super" | "self") {
+            self.acc.push_call(CallSite {
+                kind: CallKind::SameModule,
+                callee,
+                receiver: None,
+                arg_receivers,
+                is_assertion: false,
+                span,
+            });
+            return;
         }
-        "scoped_identifier" => {
-            if let Some((prefix, name)) = syntax::split_scoped_path(node)
-                && name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-            {
-                let mut full = prefix;
-                full.push(name);
-                return (Some(syntax::rust_type_ref(full.join("::"))), None, None);
-            }
-            (None, None, None)
+        let normalized: Vec<&str> = prefix
+            .iter()
+            .map(String::as_str)
+            .filter(|&s| s != "self" && s != "super")
+            .collect();
+        let ty_path = normalized.join("::");
+        if let Some(&maybe_type) = normalized.last()
+            && maybe_type
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_uppercase())
+        {
+            self.acc
+                .push_constructed_type(syntax::rust_type_ref(ty_path.as_str()));
         }
-        "struct_expression" => {
-            let ty = node
-                .field("name")
-                .map(|n| syntax::rust_type_ref(strip_turbofish(&n.text())));
-            (ty, None, None)
-        }
-        "call_expression" => {
-            let Some(raw_func) = node.field("function") else {
-                return (None, None, None);
-            };
-            let func_node = if raw_func.kind() == "generic_function" {
-                let Some(inner) = raw_func.field("function") else {
-                    return (None, None, None);
-                };
-                inner
-            } else {
-                raw_func
-            };
-            match func_node.kind().as_ref() {
-                "identifier" => (None, None, Some(func_node.text().into_owned())),
-                "field_expression" => {
-                    let method = func_node
-                        .field("field")
-                        .map(|f| f.text().into_owned())
-                        .unwrap_or_default();
-                    if let Some(recv) = func_node.field("value") {
-                        if syntax::is_transparent_chain_method(method.as_str()) {
-                            return infer_expr_origin(&recv);
-                        }
-                        if !method.is_empty()
-                            && let Some(call_recv) = extract_expr_receiver(&recv)
-                        {
-                            return (None, Some(call_recv), Some(method));
-                        }
-                    }
-                    (None, None, None)
-                }
-                "scoped_identifier" => {
-                    let Some((prefix, callee)) = syntax::split_scoped_path(&func_node) else {
-                        return (None, None, None);
-                    };
-                    if let Some(owner) = prefix.last()
-                        && owner.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-                    {
-                        if matches!(
-                            owner.as_str(),
-                            "Box" | "Arc" | "Rc" | "Mutex" | "RwLock" | "RefCell"
-                        ) && callee == "new"
-                            && let Some(args) = node.field("arguments")
-                            && let Some(first_arg) = args.children().find(TsNode::is_named)
-                        {
-                            return infer_expr_origin(&first_arg);
-                        }
-                        return (Some(syntax::rust_type_ref(prefix.join("::"))), None, None);
-                    }
-                    (None, None, Some(callee))
-                }
-                _ => (None, None, None),
-            }
-        }
-        _ => (None, None, None),
+        self.acc.push_call(CallSite {
+            kind: CallKind::Scoped,
+            callee,
+            receiver: syntax::rust_scoped_receiver(ty_path),
+            arg_receivers,
+            is_assertion: false,
+            span,
+        });
     }
 }

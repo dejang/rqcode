@@ -1,5 +1,9 @@
+mod behavior;
 mod coupling;
 
+pub use self::behavior::{
+    AssertionOutcome, BoundaryClass, FiniteFloat, FunctionBehaviorFacts, NumericValue,
+};
 pub use self::coupling::{
     AssertionSummary, EncapsulationEscape, FunctionCouplingFacts, ModuleMock, ReprAssertion,
     SpySite, TestHookSite,
@@ -225,6 +229,7 @@ pub struct CallSite {
     pub callee: String,
     pub receiver: Option<CallReceiver>,
     pub arg_receivers: Vec<Option<CallReceiver>>,
+    pub is_assertion: bool,
     pub span: Span,
 }
 
@@ -389,6 +394,7 @@ pub struct FunctionDecl {
     pub referenced_idents: Vec<String>,
     pub scoped_ident_refs: Vec<String>,
     pub coupling: FunctionCouplingFacts,
+    pub behavior: FunctionBehaviorFacts,
     pub span: Span,
 }
 

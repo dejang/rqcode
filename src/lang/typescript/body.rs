@@ -1,4 +1,5 @@
 use super::TsNode;
+use super::behavior::TsBehavior;
 use super::coupling;
 use super::expr::{self, PatternReadTarget, TsBodyContext};
 use super::jsx;
@@ -13,6 +14,8 @@ pub(super) use crate::lang::common::ExtractedBody;
 
 pub(super) struct TsBodyWalker<'a, 'b> {
     ctx: &'b TsBodyContext<'a, 'b>,
+    in_test_code: bool,
+    in_type_context: bool,
     acc: BodyAccumulator,
 }
 
@@ -27,9 +30,11 @@ impl<'a> BodyMetadataWalker<'a> for TsBodyWalker<'a, '_> {
 }
 
 impl<'a, 'b> TsBodyWalker<'a, 'b> {
-    pub(super) fn new(ctx: &'b TsBodyContext<'a, 'b>) -> Self {
+    pub(super) fn new(ctx: &'b TsBodyContext<'a, 'b>, in_test_code: bool) -> Self {
         Self {
             ctx,
+            in_test_code,
+            in_type_context: false,
             acc: BodyAccumulator::default(),
         }
     }
@@ -66,21 +71,18 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
             }
             return;
         }
-        match node.kind().as_ref() {
-            "comment" | "string" => return,
+        let kind = node.kind();
+        match kind.as_ref() {
+            "comment" => return,
+            "type_annotation"
+            | "type_arguments"
+            | "type_parameters"
+            | "type_alias_declaration"
+            | "interface_declaration"
+            | "literal_type" => return self.walk_type_context(node),
+            "as_expression" | "satisfies_expression" => return self.walk_typed_expr(node, mode),
             "assignment_expression" | "augmented_assignment_expression" => {
-                let lhs_mode = if node.kind() == "augmented_assignment_expression" {
-                    AccessMode::ReadWrite
-                } else {
-                    AccessMode::Write
-                };
-                if let Some(left) = node.field("left") {
-                    self.walk(&left, lhs_mode);
-                }
-                if let Some(right) = node.field("right") {
-                    self.walk(&right, AccessMode::Read);
-                }
-                return;
+                return self.walk_assignment(node, kind.as_ref());
             }
             "update_expression" => {
                 if let Some(arg) = node.field("argument") {
@@ -88,32 +90,28 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
                 }
                 return;
             }
-            "call_expression" => {
-                self.record_call(node);
-                let func_range = node.field("function").map(|f| f.range());
-                for child in node.children() {
-                    if func_range == Some(child.range()) {
-                        self.walk_call_callee(&child);
-                    } else {
-                        self.walk(&child, AccessMode::Read);
-                    }
-                }
-                return;
-            }
+            "call_expression" => return self.walk_call_expression(node),
             "member_expression" => {
+                if self.in_type_context {
+                    return self.walk_children_read(node);
+                }
+                if self.in_test_code {
+                    TsBehavior::new(self.acc.behavior_mut()).inspect_member_assertion(node);
+                }
                 if let Some(raw_obj) = node.field("object")
                     && let Some(prop) = node.field("property")
                 {
-                    self.record_member_or_subscript_access(
-                        node,
-                        &raw_obj,
-                        prop.text().into_owned(),
-                        mode,
-                    );
+                    let prop_name = prop.text().into_owned();
+                    TsBehavior::new(self.acc.behavior_mut())
+                        .maybe_record_domain_symbol(&raw_obj, &prop_name);
+                    self.record_member_or_subscript_access(node, &raw_obj, prop_name, mode);
                 }
                 return;
             }
             "subscript_expression" => {
+                if self.in_type_context {
+                    return self.walk_children_read(node);
+                }
                 if let Some(index_node) = node.field("index")
                     && let Some(field_name) = syntax::extract_static_string_key(&index_node)
                     && let Some(raw_obj) = node.field("object")
@@ -127,11 +125,17 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
             "required_parameter" | "optional_parameter" => {
                 self.record_nested_param_object_pattern(node);
             }
-            _ => {}
+            _ => {
+                if !self.in_type_context
+                    && TsBehavior::new(self.acc.behavior_mut()).inspect_body_node(node)
+                {
+                    return;
+                }
+            }
         }
 
         if node.is_leaf() {
-            if node.kind().as_ref() == "identifier" {
+            if kind.as_ref() == "identifier" {
                 self.acc.push_referenced_ident(node.text().into_owned());
             }
             return;
@@ -144,6 +148,60 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
         };
         for child in node.children() {
             self.walk(&child, next_mode);
+        }
+    }
+
+    fn walk_children_read(&mut self, node: &TsNode<'a>) {
+        for child in node.children() {
+            self.walk(&child, AccessMode::Read);
+        }
+    }
+
+    fn walk_type_context(&mut self, node: &TsNode<'a>) {
+        let prev = self.in_type_context;
+        self.in_type_context = true;
+        self.walk_children_read(node);
+        self.in_type_context = prev;
+    }
+
+    fn walk_typed_expr(&mut self, node: &TsNode<'a>, mode: AccessMode) {
+        let mut named = node
+            .children()
+            .filter(|c| c.is_named() && !common::is_comment_kind(c.kind().as_ref()));
+        if let Some(expr_child) = named.next() {
+            self.walk(&expr_child, mode);
+        }
+        let prev = self.in_type_context;
+        self.in_type_context = true;
+        for ty_child in named {
+            self.walk(&ty_child, AccessMode::Read);
+        }
+        self.in_type_context = prev;
+    }
+
+    fn walk_assignment(&mut self, node: &TsNode<'a>, kind: &str) {
+        let lhs_mode = if kind == "augmented_assignment_expression" {
+            AccessMode::ReadWrite
+        } else {
+            AccessMode::Write
+        };
+        if let Some(left) = node.field("left") {
+            self.walk(&left, lhs_mode);
+        }
+        if let Some(right) = node.field("right") {
+            self.walk(&right, AccessMode::Read);
+        }
+    }
+
+    fn walk_call_expression(&mut self, node: &TsNode<'a>) {
+        self.record_call(node);
+        let func_range = node.field("function").map(|f| f.range());
+        for child in node.children() {
+            if func_range == Some(child.range()) {
+                self.walk_call_callee(&child);
+            } else {
+                self.walk(&child, AccessMode::Read);
+            }
         }
     }
 
@@ -218,9 +276,7 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
             node.kind().as_ref(),
             "member_expression" | "subscript_expression"
         ) {
-            for child in node.children() {
-                self.walk(&child, AccessMode::Read);
-            }
+            self.walk_children_read(node);
         } else {
             self.walk(node, AccessMode::Read);
         }
@@ -308,6 +364,9 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
     }
 
     fn record_call(&mut self, call_node: &TsNode<'a>) {
+        let is_assertion = self.in_test_code
+            && !self.in_type_context
+            && TsBehavior::new(self.acc.behavior_mut()).inspect_ts_call(call_node);
         let Some(func_node) = call_node.field("function") else {
             return;
         };
@@ -319,6 +378,7 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
                     callee: String::from("default"),
                     receiver: Some(CallReceiver::Named(target_mod.to_string())),
                     arg_receivers: Vec::new(),
+                    is_assertion: false,
                     span,
                 });
             }
@@ -333,6 +393,7 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
                     callee: func_node.text().into_owned(),
                     receiver: None,
                     arg_receivers,
+                    is_assertion,
                     span,
                 });
             }
@@ -347,7 +408,7 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
                 let Some(raw_obj) = func_node.field("object") else {
                     return;
                 };
-                self.record_member_call(&raw_obj, callee, arg_receivers, span);
+                self.record_member_call(&raw_obj, callee, arg_receivers, is_assertion, span);
             }
             "subscript_expression" => {
                 let Some(index_node) = func_node.field("index") else {
@@ -359,7 +420,7 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
                 let Some(raw_obj) = func_node.field("object") else {
                     return;
                 };
-                self.record_member_call(&raw_obj, callee, arg_receivers, span);
+                self.record_member_call(&raw_obj, callee, arg_receivers, is_assertion, span);
             }
             _ => {}
         }
@@ -370,6 +431,7 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
         raw_obj: &TsNode<'a>,
         callee: String,
         arg_receivers: Vec<Option<CallReceiver>>,
+        is_assertion: bool,
         span: Span,
     ) {
         let obj = expr::unwrap_ts_receiver(raw_obj);
@@ -380,11 +442,14 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
                 callee,
                 receiver: Some(CallReceiver::SelfInstance),
                 arg_receivers,
+                is_assertion,
                 span,
             }),
-            "identifier" => self.record_ident_member_call(&obj, callee, arg_receivers, span),
+            "identifier" => {
+                self.record_ident_member_call(&obj, callee, arg_receivers, is_assertion, span);
+            }
             "member_expression" => {
-                self.record_nested_member_call(&obj, callee, arg_receivers, span);
+                self.record_nested_member_call(&obj, callee, arg_receivers, is_assertion, span);
             }
             _ => {
                 let receiver = if let (Some(ty), _, _) = self.ctx.infer_expr_origin(&obj) {
@@ -400,6 +465,7 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
                     callee,
                     receiver: Some(receiver),
                     arg_receivers,
+                    is_assertion,
                     span,
                 });
             }
@@ -411,6 +477,7 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
         obj: &TsNode<'a>,
         callee: String,
         arg_receivers: Vec<Option<CallReceiver>>,
+        is_assertion: bool,
         span: Span,
     ) {
         let obj_name = obj.text().into_owned();
@@ -440,6 +507,7 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
                 callee,
                 receiver: Some(CallReceiver::Named(obj_name)),
                 arg_receivers,
+                is_assertion,
                 span,
             });
         }
@@ -450,6 +518,7 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
         obj: &TsNode<'a>,
         callee: String,
         arg_receivers: Vec<Option<CallReceiver>>,
+        is_assertion: bool,
         span: Span,
     ) {
         if let Some(ns_node) = obj.field("object")
@@ -475,6 +544,7 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
                 callee,
                 receiver: Some(CallReceiver::Named(obj.text().into_owned())),
                 arg_receivers,
+                is_assertion,
                 span,
             });
         }
