@@ -73,7 +73,7 @@ public class Order {
         rust_language_spec(),
         "pub struct Order { pub cents: u64 }\nimpl Order { pub fn new(cents: u64) -> Self { Self { cents } } pub fn total(&self) -> u64 { self.cents } }\n",
     );
-    let rust_ast = RustFrontend.extract(&rust_tree, Path::new("."));
+    let rust_ast = RustFrontend::new().extract(&rust_tree, Path::new("."));
     assert!(rust_ast.functions.iter().all(|f| !f.is_lifecycle));
 }
 
@@ -129,7 +129,7 @@ export class MutableParam {
         rust_language_spec(),
         "#[derive(Serialize)]\npub struct RustDto { pub id: u64 }\n",
     );
-    let rust_ast = RustFrontend.extract(&rust_tree, Path::new("."));
+    let rust_ast = RustFrontend::new().extract(&rust_tree, Path::new("."));
     assert!(!rust_ast.types[0].is_immutable_record);
     assert!(rust_ast.types[0].has_implicit_field_readers);
 
@@ -166,7 +166,7 @@ fn frontends_set_export_origin_and_span_for_direct_internal_reexports() {
         rust_language_spec(),
         "pub struct A;\npub use crate::b::B;\n",
     );
-    let rust_ast = RustFrontend.extract(&rust_tree, Path::new("."));
+    let rust_ast = RustFrontend::new().extract(&rust_tree, Path::new("."));
     let rust_reexport = rust_ast
         .exports
         .iter()

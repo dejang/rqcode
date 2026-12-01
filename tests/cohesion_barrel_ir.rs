@@ -114,7 +114,7 @@ fn rust_and_swift_frontends_classify_all_files_as_non_barrel() {
         ("src/prelude.rs", "pub use crate::order::Order;\n"),
     ] {
         let rust_tree = SyntaxTree::parse(path, path, rust_language_spec(), src);
-        let rust_ast = RustFrontend.extract(&rust_tree, Path::new("."));
+        let rust_ast = RustFrontend::new().extract(&rust_tree, Path::new("."));
         assert_eq!(rust_ast.barrel_kind, BarrelKind::None, "{path}");
         assert!(!rust_ast.is_barrel(), "{path}");
     }

@@ -12,7 +12,7 @@ use std::path::Path;
 
 fn parse_rust(rel_path: &str, src: &str) -> (SyntaxTree, FileAst) {
     let tree = SyntaxTree::parse(rel_path, rel_path, rust_language_spec(), src);
-    let ast = RustFrontend.extract(&tree, Path::new("."));
+    let ast = RustFrontend::new().extract(&tree, Path::new("."));
     (tree, ast)
 }
 

@@ -518,7 +518,7 @@ mod tests {
     }
 
     fn extract_test(src: &str) -> crate::ast::item::FunctionDecl {
-        let frontend = RustFrontend;
+        let frontend = RustFrontend::new();
         let tree = SyntaxTree::parse("src/demo.rs", "src/demo.rs", frontend.grammar(), src);
         frontend
             .extract(&tree, Path::new("."))

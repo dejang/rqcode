@@ -1,8 +1,8 @@
 use rqcode::ast::codebase::Codebase;
 use rqcode::ast::item::{
     ConditionalGuard, ExportBinding, ExportDecl, ExportOrigin, FunctionCouplingFacts, FunctionDecl,
-    FunctionRole, ImportDecl, ImportKind, ImportOrigin, ParamAccess, ParamDecl, SubclassPolicy,
-    TypeDecl, TypeKind, TypeRef, Visibility,
+    FunctionRole, ImportDecl, ImportKind, ImportOrigin, ImportTargetScope, ParamAccess, ParamDecl,
+    SubclassPolicy, TypeDecl, TypeKind, TypeRef, Visibility,
 };
 use rqcode::ast::similarity::NormalizedTree;
 use rqcode::ast::{BarrelKind, FileAst, FileRole, ModulePath, SyntaxTree};
@@ -72,8 +72,10 @@ fn make_fn_with_param(
 fn make_import(module: &ModulePath, kind: ImportKind, symbol: &str, line: usize) -> ImportDecl {
     ImportDecl {
         resolved_module: Some(module.clone()),
+        raw_specifier: None,
         module_segments: module.segments().to_vec(),
         kind,
+        target_scope: ImportTargetScope::ExactModule,
         symbol: symbol.to_string(),
         alias: None,
         in_test_module: false,
@@ -128,6 +130,8 @@ fn resolves_default_namespace_and_barrel_reexports_and_formats_member_separator(
         |symbol: &str, exported: &str, is_default: bool, is_wildcard: bool, line: usize| {
             ExportDecl {
                 source_module: Some(order_mod.clone()),
+                raw_source_specifier: None,
+                target_scope: ImportTargetScope::ExactModule,
                 symbol: symbol.to_string(),
                 exported_name: exported.to_string(),
                 is_default,
@@ -215,6 +219,8 @@ fn cyclic_barrel_reexports_terminate_cleanly() {
     let (t1, mut f1) = make_file("src/a.ts", &["src", "a"], ".");
     f1.exports.push(ExportDecl {
         source_module: Some(mod_b.clone()),
+        raw_source_specifier: None,
+        target_scope: ImportTargetScope::ExactModule,
         symbol: String::new(),
         exported_name: String::new(),
         is_default: false,
@@ -227,6 +233,8 @@ fn cyclic_barrel_reexports_terminate_cleanly() {
     let (t2, mut f2) = make_file("src/b.ts", &["src", "b"], ".");
     f2.exports.push(ExportDecl {
         source_module: Some(mod_a),
+        raw_source_specifier: None,
+        target_scope: ImportTargetScope::ExactModule,
         symbol: String::new(),
         exported_name: String::new(),
         is_default: false,
@@ -272,7 +280,7 @@ fn resolves_rust_pub_use_barrel_reexport_across_modules() {
     let mut asts = Vec::new();
     for (rel, src) in files_src {
         let tree = SyntaxTree::parse(rel, rel, rust_language_spec(), src);
-        let ast = RustFrontend.extract(&tree, Path::new("."));
+        let ast = RustFrontend::new().extract(&tree, Path::new("."));
         trees.push(tree);
         asts.push(ast);
     }

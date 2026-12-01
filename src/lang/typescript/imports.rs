@@ -3,7 +3,7 @@ use super::conventions::TypeScriptConventions;
 use super::coupling;
 use super::syntax;
 use crate::ast::item::{
-    ExportDecl, ExportOrigin, ImportDecl, ImportKind, ImportOrigin, Visibility,
+    ExportDecl, ExportOrigin, ImportDecl, ImportKind, ImportOrigin, ImportTargetScope, Visibility,
 };
 use crate::ast::{BarrelKind, ModulePath, SyntaxTree};
 use crate::diagnostic::Span;
@@ -20,6 +20,7 @@ pub(super) struct ExportClauseResult {
 
 struct ImportSource {
     resolved_module: Option<ModulePath>,
+    raw_specifier: Option<String>,
     module_segments: Vec<String>,
     in_test_module: bool,
     origin: ImportOrigin,
@@ -30,8 +31,10 @@ impl ImportSource {
     fn to_decl(&self, kind: ImportKind, symbol: String, alias: Option<String>) -> ImportDecl {
         ImportDecl {
             resolved_module: self.resolved_module.clone(),
+            raw_specifier: self.raw_specifier.clone(),
             module_segments: self.module_segments.clone(),
             kind,
+            target_scope: ImportTargetScope::ExactModule,
             symbol,
             alias,
             in_test_module: self.in_test_module,
@@ -105,6 +108,7 @@ impl<'a> ModuleImportParser<'a> {
             .map_or_else(Vec::new, |resolved| resolved.segments().to_vec());
         let src = ImportSource {
             resolved_module,
+            raw_specifier: Some(specifier),
             module_segments,
             in_test_module: in_test_file,
             origin,
@@ -147,13 +151,13 @@ impl<'a> ModuleImportParser<'a> {
     pub(super) fn parse_reexport(&self, node: &TsNode<'_>) -> Option<ExportClauseResult> {
         let span = self.tree.node_span(node);
         let source_field = node.field("source");
-        let has_source = source_field.is_some();
-        let source_module = source_field.and_then(|s| {
-            let spec = syntax::unquote_string(&s.text());
-            if self.conventions.is_asset_specifier(&spec) {
+        let raw_source_specifier = source_field.map(|s| syntax::unquote_string(&s.text()));
+        let has_source = raw_source_specifier.is_some();
+        let source_module = raw_source_specifier.as_deref().and_then(|spec| {
+            if self.conventions.is_asset_specifier(spec) {
                 return None;
             }
-            syntax::resolve_relative_module_path(self.base_dir, &spec)
+            syntax::resolve_relative_module_path(self.base_dir, spec)
         });
         let source_origin = if !has_source {
             ExportOrigin::Local
@@ -183,6 +187,8 @@ impl<'a> ModuleImportParser<'a> {
                 }
                 exports.push(ExportDecl {
                     source_module: source_module.clone(),
+                    raw_source_specifier: raw_source_specifier.clone(),
+                    target_scope: ImportTargetScope::ExactModule,
                     symbol: raw_name,
                     exported_name,
                     is_default,
@@ -207,6 +213,8 @@ impl<'a> ModuleImportParser<'a> {
             let exports = if has_source && !exported_name.is_empty() {
                 vec![ExportDecl {
                     source_module,
+                    raw_source_specifier,
+                    target_scope: ImportTargetScope::ExactModule,
                     symbol: String::new(),
                     exported_name,
                     is_default: false,
@@ -228,6 +236,8 @@ impl<'a> ModuleImportParser<'a> {
             return Some(ExportClauseResult {
                 exports: vec![ExportDecl {
                     source_module,
+                    raw_source_specifier,
+                    target_scope: ImportTargetScope::ExactModule,
                     symbol: String::new(),
                     exported_name: String::new(),
                     is_default: false,

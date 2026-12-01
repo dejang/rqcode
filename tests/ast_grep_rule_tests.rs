@@ -23,7 +23,7 @@ struct AstGrepRuleTestSuite {
 fn check_snippet(rule: &dyn Rule, src: &str, out: &mut Vec<String>) {
     out.clear();
     let tree = SyntaxTree::parse("src/probe.rs", "src/probe.rs", rust_language_spec(), src);
-    let ast = RustFrontend.extract(&tree, Path::new("."));
+    let ast = RustFrontend::new().extract(&tree, Path::new("."));
     let codebase = Codebase::build(vec![tree], vec![ast]);
     for d in rule.check(&codebase, &Config::default()) {
         out.push(format!("{} ({}): {}", d.rule_id(), d.span(), d.message()));

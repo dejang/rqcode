@@ -40,6 +40,13 @@ impl ModulePath {
     }
 
     #[must_use]
+    pub fn extend_segments(&self, tail: &[String]) -> Self {
+        let mut next = self.0.clone();
+        next.extend(tail.iter().cloned());
+        Self(next)
+    }
+
+    #[must_use]
     pub fn is_same_or_child_of(&self, ancestor: &Self) -> bool {
         self.0.len() >= ancestor.0.len() && self.0[..ancestor.0.len()] == ancestor.0[..]
     }
@@ -342,6 +349,54 @@ impl FileAst {
     #[must_use]
     pub const fn is_directory_barrel(&self) -> bool {
         matches!(self.barrel_kind, BarrelKind::DirectoryIndex)
+    }
+}
+
+/// Scoped mutable view of a [`FileAst`] used by language workspace resolvers.
+pub struct WorkspaceFileMut<'a> {
+    file: &'a mut FileAst,
+}
+
+impl<'a> WorkspaceFileMut<'a> {
+    /// Create a scoped mutable handle for applying workspace-resolution updates to `file`.
+    pub fn new(file: &'a mut FileAst) -> Self {
+        Self { file }
+    }
+
+    /// Update the file role and logical module path during workspace resolution.
+    ///
+    /// When a file transitions between production and test roles, the top-level
+    /// analysis pipeline re-extracts the file cleanly from its [`SyntaxTree`] so
+    /// syntax-derived test metadata stays exact.
+    pub fn set_identity(&mut self, role: FileRole, module_path: ModulePath) {
+        self.file.role = role;
+        self.file.module_path = module_path;
+    }
+
+    /// Visit every import declaration in this file mutably.
+    pub fn visit_imports_mut(&mut self, mut on_import: impl FnMut(&mut ImportDecl)) {
+        for imp in &mut self.file.imports {
+            on_import(imp);
+        }
+    }
+
+    /// Visit every export declaration in this file mutably.
+    pub fn visit_exports_mut(&mut self, mut on_export: impl FnMut(&mut ExportDecl)) {
+        for exp in &mut self.file.exports {
+            on_export(exp);
+        }
+    }
+
+    /// Visit every file-level and function-level module mock in this file mutably.
+    pub fn visit_module_mocks_mut(&mut self, mut on_mock: impl FnMut(&mut ModuleMock)) {
+        for mock in &mut self.file.module_mocks {
+            on_mock(mock);
+        }
+        for func in &mut self.file.functions {
+            for mock in &mut func.coupling.module_mocks {
+                on_mock(mock);
+            }
+        }
     }
 }
 

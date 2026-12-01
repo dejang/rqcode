@@ -408,7 +408,7 @@ fn cast_u64(x: i32) {
         rust_language_spec(),
         src,
     );
-    let ast = RustFrontend.extract(&tree, Path::new("."));
+    let ast = RustFrontend::new().extract(&tree, Path::new("."));
     let get_fn = |name: &str| {
         ast.functions
             .iter()

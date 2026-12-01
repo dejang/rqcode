@@ -24,7 +24,7 @@ fn parse_ts(rel_path: &str, src: &str) -> (SyntaxTree, FileAst) {
 
 fn parse_rust(rel_path: &str, src: &str) -> (SyntaxTree, FileAst) {
     let tree = SyntaxTree::parse(rel_path, rel_path, rust_language_spec(), src);
-    let ast = RustFrontend.extract(&tree, Path::new("."));
+    let ast = RustFrontend::new().extract(&tree, Path::new("."));
     (tree, ast)
 }
 
@@ -287,7 +287,9 @@ export function useLogger(x: ExtLogger): void {}
         "src/logger.rs",
         "struct Logger { secret: u64 }\npub use third_party::Logger as ExtLogger;\n",
     );
-    assert_eq!(rf1.exports, Vec::new());
+    assert_eq!(rf1.exports.len(), 1);
+    assert_eq!(rf1.exports[0].origin, ExportOrigin::DirectExternal);
+    assert_eq!(rf1.exports[0].source_module, None);
     let (rt2, rf2) = parse_rust(
         "src/consumer.rs",
         "use crate::logger::ExtLogger;\npub fn use_logger(_x: &ExtLogger) {}\n",

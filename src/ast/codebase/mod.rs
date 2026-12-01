@@ -1,6 +1,7 @@
 mod bind;
 mod call_resolve;
 mod model;
+mod module_graph;
 mod queries;
 mod resolve;
 mod surface;
@@ -10,6 +11,7 @@ pub use self::model::{
     ExternalFuncUsage, FileId, FuncId, IndexedFunc, IndexedType, ResolvedFieldInit,
     ResolvedInterfaceImpl, ResolvedParam, TypeId, TypeTestProfile,
 };
+pub use self::module_graph::{ModuleEdge, ModuleEdgeKind, ModuleGraph, ModuleId, ModuleNode};
 pub use self::surface::{EffectiveVisibility, PublicSurface};
 
 use self::bind::FunctionBinder;
@@ -33,6 +35,7 @@ pub struct Codebase {
     file_visibility_bypass_modules: Vec<Vec<ModulePath>>,
     is_binary_only_package: bool,
     interface_impls: Vec<ResolvedInterfaceImpl>,
+    module_graph: ModuleGraph,
     public_surface: PublicSurface,
 }
 
@@ -41,24 +44,19 @@ impl Codebase {
     pub fn build(trees: Vec<SyntaxTree>, mut files: Vec<FileAst>) -> Self {
         let mut file_by_rel_path = HashMap::with_capacity(files.len());
         let mut types = Vec::new();
-        let mut has_binary_entry = false;
-        let mut has_lib_root = false;
+        let (mut has_binary_entry, mut has_lib_root) = (false, false);
 
         for (file_idx, file) in files.iter_mut().enumerate() {
             let file_id = FileId(file_idx);
             file_by_rel_path.insert(file.relative_path.clone(), file_id);
-            match file.role {
-                FileRole::BinaryEntrypoint => has_binary_entry = true,
-                FileRole::LibraryRoot => has_lib_root = true,
-                FileRole::Module | FileRole::UnitTest | FileRole::IntegrationTest => {}
-            }
+            has_binary_entry |= file.role == FileRole::BinaryEntrypoint;
+            has_lib_root |= file.role == FileRole::LibraryRoot;
             for decl in &mut file.functions {
                 decl.behavior.finish();
             }
             for decl in &file.types {
-                let id = TypeId(types.len());
                 types.push(IndexedType {
-                    id,
+                    id: TypeId(types.len()),
                     file_id,
                     module_path: file.module_path.clone(),
                     decl: decl.clone(),
@@ -67,6 +65,7 @@ impl Codebase {
             }
         }
 
+        let module_graph = ModuleGraph::build(&files);
         self::bind::attach_type_bases(&files, &mut types);
         let binder = FunctionBinder::new(&files, &types);
         let interface_impls = binder.resolve_interface_impls(&files, &types);
@@ -79,9 +78,7 @@ impl Codebase {
             for decl in &file.functions {
                 let id = FuncId(functions.len());
                 if !is_test_file && !decl.role.is_test_code() {
-                    if decl.role.is_entrypoint() {
-                        has_binary_entry = true;
-                    }
+                    has_binary_entry |= decl.role.is_entrypoint();
                     if decl.is_free_function() {
                         free_funcs_by_name
                             .entry(decl.name.clone())
@@ -142,6 +139,7 @@ impl Codebase {
             file_visibility_bypass_modules,
             is_binary_only_package,
             interface_impls,
+            module_graph,
             public_surface,
         }
     }
@@ -196,6 +194,11 @@ impl Codebase {
     #[must_use]
     pub fn interface_impls(&self) -> &[ResolvedInterfaceImpl] {
         &self.interface_impls
+    }
+
+    #[must_use]
+    pub fn module_graph(&self) -> &ModuleGraph {
+        &self.module_graph
     }
 
     #[must_use]
@@ -300,8 +303,8 @@ mod tests {
     use crate::ast::item::{
         CallKind, CallReceiver, CallSite, ConditionalGuard, ExportBinding, ExportDecl,
         ExportOrigin, FieldAccess, FieldDecl, FunctionBehaviorFacts, FunctionCouplingFacts,
-        FunctionDecl, FunctionRole, ImportDecl, ImportKind, ImportOrigin, ParamAccess, ParamDecl,
-        SubclassPolicy, TypeDecl, TypeKind, TypeRef, Visibility,
+        FunctionDecl, FunctionRole, ImportDecl, ImportKind, ImportOrigin, ImportTargetScope,
+        ParamAccess, ParamDecl, SubclassPolicy, TypeDecl, TypeKind, TypeRef, Visibility,
     };
     use crate::ast::similarity::NormalizedTree;
     use crate::lang::rust::rust_language_spec;
@@ -366,30 +369,63 @@ mod tests {
         }
     }
 
-    #[test]
-    fn resolves_external_free_functions_and_field_mutations_across_modules() {
-        let order_type = TypeDecl {
-            name: "Order".into(),
+    fn stub_type(name: &str, vis: Visibility, fields: Vec<FieldDecl>, span: Span) -> TypeDecl {
+        TypeDecl {
+            name: name.into(),
             kind: TypeKind::Struct,
-            visibility: Visibility::Public,
+            visibility: vis,
             in_test_module: false,
             export_binding: ExportBinding::Standard,
             has_implicit_field_readers: false,
             is_immutable_record: false,
             subclass_policy: SubclassPolicy::Closed,
             base_types: Vec::new(),
-            fields: vec![FieldDecl {
-                name: "total".into(),
-                type_name: Some(TypeRef::Named("u64".into())),
-                visibility: Visibility::Public,
-                explicit_visibility: false,
-                is_mut_ref: false,
-                conditional_guard: ConditionalGuard::None,
-                span: Span::new("src/order.rs", 2, 5, 2, 20),
-            }],
+            fields,
             annotations: Vec::new(),
-            span: Span::new("src/order.rs", 1, 1, 3, 2),
+            span,
+        }
+    }
+
+    fn stub_import(
+        src: &[&str],
+        kind: ImportKind,
+        symbol: &str,
+        alias: Option<&str>,
+        span: Span,
+    ) -> ImportDecl {
+        let segs: Vec<String> = src.iter().map(|s| (*s).into()).collect();
+        ImportDecl {
+            resolved_module: Some(ModulePath::new(segs.clone())),
+            raw_specifier: None,
+            module_segments: segs,
+            kind,
+            target_scope: ImportTargetScope::ExactModule,
+            symbol: symbol.into(),
+            alias: alias.map(str::to_string),
+            in_test_module: false,
+            bypasses_visibility: false,
+            origin: ImportOrigin::Project,
+            span,
+        }
+    }
+
+    #[test]
+    fn resolves_external_free_functions_and_field_mutations_across_modules() {
+        let field = FieldDecl {
+            name: "total".into(),
+            type_name: Some(TypeRef::Named("u64".into())),
+            visibility: Visibility::Public,
+            explicit_visibility: false,
+            is_mut_ref: false,
+            conditional_guard: ConditionalGuard::None,
+            span: Span::new("src/order.rs", 2, 5, 2, 20),
         };
+        let order_type = stub_type(
+            "Order",
+            Visibility::Public,
+            vec![field],
+            Span::new("src/order.rs", 1, 1, 3, 2),
+        );
         let mut helper = stub_fn(
             "apply_discount",
             None,
@@ -411,7 +447,6 @@ mod tests {
             is_read: false,
             span: Span::new("src/pricing.rs", 5, 5, 5, 20),
         });
-
         let (t1, f1) = make_file(
             "src/order.rs",
             &["crate", "order"],
@@ -419,54 +454,33 @@ mod tests {
             vec![],
             vec![],
         );
+        let imp = stub_import(
+            &["crate", "order"],
+            ImportKind::Named,
+            "Order",
+            Some("Ord"),
+            Span::new("src/pricing.rs", 1, 1, 1, 35),
+        );
         let (t2, f2) = make_file(
             "src/pricing.rs",
             &["crate", "pricing"],
             vec![],
             vec![helper],
-            vec![ImportDecl {
-                resolved_module: Some(ModulePath::new(vec!["crate".into(), "order".into()])),
-                module_segments: vec!["crate".into(), "order".into()],
-                kind: ImportKind::Named,
-                symbol: "Order".into(),
-                alias: Some("Ord".into()),
-                in_test_module: false,
-                bypasses_visibility: false,
-                origin: ImportOrigin::Project,
-                span: Span::new("src/pricing.rs", 1, 1, 1, 35),
-            }],
+            vec![imp],
         );
 
         let codebase = Codebase::build(vec![t1, t2], vec![f1, f2]);
         let usages = codebase.external_free_functions_for(codebase.types()[0].id);
         assert_eq!(usages.len(), 1);
-        assert!(usages[0].takes_mut_ref);
-        assert!(usages[0].mutates_fields());
+        assert!(usages[0].takes_mut_ref && usages[0].mutates_fields());
         assert_eq!(usages[0].direct_field_writes, vec!["total"]);
     }
 
     #[test]
     fn tests_for_does_not_conflate_same_named_methods_across_unrelated_types() {
-        let ty_a = TypeDecl {
-            name: "Alpha".into(),
-            kind: TypeKind::Struct,
-            visibility: Visibility::Private,
-            in_test_module: false,
-            export_binding: ExportBinding::Standard,
-            has_implicit_field_readers: false,
-            is_immutable_record: false,
-            subclass_policy: SubclassPolicy::Closed,
-            base_types: Vec::new(),
-            fields: vec![],
-            annotations: vec![],
-            span: Span::new("src/a.rs", 1, 1, 1, 15),
-        };
-        let alpha_new = stub_fn(
-            "new",
-            Some("Alpha"),
-            FunctionRole::Production,
-            Span::new("src/a.rs", 2, 1, 2, 15),
-        );
+        let sp_a = Span::new("src/a.rs", 1, 1, 1, 15);
+        let ty_a = stub_type("Alpha", Visibility::Private, vec![], sp_a.clone());
+        let alpha_new = stub_fn("new", Some("Alpha"), FunctionRole::Production, sp_a);
         let mut unrelated_test = stub_fn(
             "tests_beta",
             None,
@@ -484,7 +498,6 @@ mod tests {
         unrelated_test
             .constructed_types
             .push(TypeRef::Named("Beta".to_string()));
-
         let (t1, f1) = make_file(
             "src/a.rs",
             &["crate", "a"],
@@ -514,6 +527,8 @@ mod tests {
         let sp = Span::new("src/a.rs", 1, 1, 1, 10);
         let exp = |src, sym: &str, out: &str, is_default| ExportDecl {
             source_module: Some(mp(src)),
+            raw_source_specifier: None,
+            target_scope: ImportTargetScope::ExactModule,
             symbol: sym.into(),
             exported_name: out.into(),
             is_wildcard: false,
@@ -546,28 +561,13 @@ mod tests {
                 span: sp.clone(),
             });
         }
-        let imp = |src: &[&str], kind, alias: &str| ImportDecl {
-            resolved_module: Some(mp(src)),
-            module_segments: src.iter().map(|s| (*s).into()).collect(),
-            kind,
-            symbol: "default".into(),
-            alias: Some(alias.into()),
-            in_test_module: false,
-            bypasses_visibility: false,
-            origin: ImportOrigin::Project,
-            span: sp.clone(),
-        };
-        let (t_u, f_u) = make_file(
-            "src/u.rs",
-            &["crate", "u"],
-            vec![],
-            vec![ufn],
-            vec![
-                imp(&["crate", "a"], ImportKind::Default, "cyc"),
-                imp(&["crate", "c"], ImportKind::Named, "c_def"),
-                imp(&["crate", "d"], ImportKind::Named, "d_def"),
-            ],
-        );
+        let imp = |m, kind, alias| stub_import(m, kind, "default", Some(alias), sp.clone());
+        let imports = vec![
+            imp(&["crate", "a"], ImportKind::Default, "cyc"),
+            imp(&["crate", "c"], ImportKind::Named, "c_def"),
+            imp(&["crate", "d"], ImportKind::Named, "d_def"),
+        ];
+        let (t_u, f_u) = make_file("src/u.rs", &["crate", "u"], vec![], vec![ufn], imports);
         let cb = Codebase::build(vec![t_a, t_b, t_c, t_d, t_u], vec![f_a, f_b, f_c, f_d, f_u]);
         let u = cb
             .functions()
@@ -576,15 +576,11 @@ mod tests {
             .expect("caller");
         assert_eq!(u.resolved_callees[0], None);
         assert_eq!(
-            cb.functions()[u.resolved_callees[1].expect("c_def").0]
-                .decl
-                .name,
+            cb.func(u.resolved_callees[1].expect("c_def")).decl.name,
             "default"
         );
         assert_eq!(
-            cb.functions()[u.resolved_callees[2].expect("d_def").0]
-                .decl
-                .name,
+            cb.func(u.resolved_callees[2].expect("d_def")).decl.name,
             "real_def"
         );
     }

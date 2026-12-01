@@ -150,7 +150,7 @@ fn parse_rust_mod(
     src: &str,
 ) -> (SyntaxTree, rqcode::ast::FileAst) {
     let tree = SyntaxTree::parse(rel, rel, rust_language_spec(), src);
-    let mut ast = RustFrontend.extract(&tree, Path::new("."));
+    let mut ast = RustFrontend::new().extract(&tree, Path::new("."));
     ast.module_path = ModulePath::new(segs.iter().map(|s| (*s).to_owned()).collect());
     if let Some(target) = import_target {
         ast.imports[0].resolved_module = Some(ModulePath::new(
@@ -275,7 +275,7 @@ fn frontends_set_explicit_visibility_and_swift_class_receivers_accurately() {
         rust_language_spec(),
         "pub struct S { priv_field: i32, pub pub_field: i32, pub(crate) crate_field: i32 }\n",
     );
-    let rust_ast = RustFrontend.extract(&rust_tree, Path::new("."));
+    let rust_ast = RustFrontend::new().extract(&rust_tree, Path::new("."));
     let s = &rust_ast.types[0];
     assert_eq!(s.fields[0].visibility, Visibility::Private);
     assert!(!s.fields[0].explicit_visibility);

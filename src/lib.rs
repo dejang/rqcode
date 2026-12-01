@@ -7,7 +7,7 @@ pub mod rules;
 pub mod source;
 
 use crate::ast::codebase::Codebase;
-use crate::ast::{FileAst, SyntaxTree};
+use crate::ast::{FileAst, FileRole, LanguageId, SyntaxTree};
 use crate::config::{Config, ConfigError};
 use crate::lang::LanguageRegistry;
 use crate::report::Report;
@@ -15,6 +15,7 @@ use crate::rules::RuleRegistry;
 use crate::rules::ast_grep::{AstGrepRuleError, AstGrepYamlRule, load_rules_from_dir};
 use crate::source::{SourceError, SourceTree};
 use rayon::prelude::*;
+use std::collections::HashSet;
 use std::path::Path;
 use thiserror::Error;
 
@@ -131,7 +132,27 @@ impl Analyzer {
             })
             .collect();
 
-        let (trees, files): (Vec<_>, Vec<_>) = parsed.into_iter().unzip();
+        let (trees, mut files): (Vec<_>, Vec<_>) = parsed.into_iter().unzip();
+        let manifest_root = sources.is_disk_backed().then_some(root);
+        let pre_roles: Vec<FileRole> = files.iter().map(|f| f.role).collect();
+        self.languages.resolve_workspaces(manifest_root, &mut files);
+
+        // Re-extract any file whose manifest role changed (e.g., production <-> test or
+        // module <-> binary entrypoint) so role-dependent extraction metadata stays exact.
+        let mut reclassified_langs: HashSet<LanguageId> = HashSet::new();
+        for (idx, file) in files.iter_mut().enumerate() {
+            if file.role != pre_roles[idx]
+                && let Some(frontend) = self.languages.frontend_for_id(file.language)
+            {
+                *file = frontend.extract_module(&trees[idx], file.module_path.clone(), file.role);
+                reclassified_langs.insert(file.language);
+            }
+        }
+        for lang_id in reclassified_langs {
+            if let Some(frontend) = self.languages.frontend_for_id(lang_id) {
+                frontend.resolve_workspace(manifest_root, &mut files);
+            }
+        }
         Codebase::build(trees, files)
     }
 }

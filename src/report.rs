@@ -126,7 +126,7 @@ mod tests {
     fn filters_suppressed_diagnostics_and_sorts_deterministically() {
         let src = "// rqcode:allow(no-todo-macro)\nfn a() { todo!(); }\n";
         let tree = SyntaxTree::parse("src/a.rs", "src/a.rs", rust_language_spec(), src);
-        let ast = RustFrontend.extract(&tree, Path::new("."));
+        let ast = RustFrontend::new().extract(&tree, Path::new("."));
         let codebase = Codebase::build(vec![tree], vec![ast]);
 
         let raw = vec![

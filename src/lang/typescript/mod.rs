@@ -12,6 +12,7 @@ mod members;
 mod normalize;
 mod props;
 mod syntax;
+mod workspace;
 
 pub use self::conventions::TypeScriptConventions;
 pub use self::grammar::{tsx_language_spec, typescript_language_spec};
@@ -84,6 +85,10 @@ impl LanguageFrontend for TypeScriptFrontend {
         role: FileRole,
     ) -> FileAst {
         TypeScriptExtractor::new(tree, module_path, &self.conventions).extract_file(role)
+    }
+
+    fn resolve_workspace(&self, manifest_root: Option<&Path>, files: &mut [FileAst]) {
+        workspace::resolve_workspace(manifest_root, files, &self.conventions);
     }
 }
 

@@ -16,7 +16,10 @@ use self::representation::check_repr_assertions;
 use self::surface::SurfaceChecker;
 use crate::ast::ModulePath;
 use crate::ast::codebase::{Codebase, FileId, FuncId, IndexedFunc, IndexedType, TypeId};
-use crate::ast::item::{CallKind, CallReceiver, FieldDecl, ImportDecl, ImportKind, Visibility};
+use crate::ast::item::{
+    CallKind, CallReceiver, ExportOrigin, FieldDecl, ImportDecl, ImportKind, ImportOrigin,
+    ImportTargetScope, Visibility,
+};
 use crate::config::{Config, TestCouplingConfig};
 use crate::diagnostic::{Diagnostic, Span};
 use crate::rules::Rule;
@@ -61,18 +64,9 @@ impl TestCouplingRuleId {
     }
 }
 
-/// Detects production code reshaped for tests and tests coupled to private/internal details:
-/// - production functions/methods whose only callers are tests (`test-only-production-api`)
-/// - production fields written in production but read only by tests (`test-only-production-field`)
-/// - tests calling private production functions or methods (`test-calls-private-api`)
-/// - tests directly reading, mutating, or initializing private fields (`test-accesses-private-field`)
-/// - tests bypassing a package's public surface to access internal code (`test-bypasses-public-surface`)
-/// - internal APIs widened explicitly only for external tests (`overexposed-for-tests`)
-/// - test-only conditional branches or debug-guarded hooks in production code (`production-test-hook`)
-/// - runtime reflection or closed-class subclassing escapes in tests (`test-encapsulation-escape`)
-/// - tests mocking internal modules, spying on the SUT, or asserting only interactions (`test-mocks-internal-collaborator`, `test-spies-on-sut`, `interaction-only-test`)
-/// - single-implementation interfaces created only for test doubles (`mock-only-abstraction`)
-/// - exact-equality assertions on debug representations exposing private fields (`test-asserts-internal-representation`)
+/// Detects production code reshaped for tests (test-only APIs/fields, overexposure, test hooks)
+/// and tests coupled to private/internal details (private API/field access, surface bypasses,
+/// encapsulation escapes, internal mocking, SUT spies, mock-only abstractions, and repr assertions).
 pub struct TestCouplingRule;
 
 impl Rule for TestCouplingRule {
@@ -105,7 +99,10 @@ pub(super) struct TestCouplingIndex<'a> {
     codebase: &'a Codebase,
     max_reexport_depth: usize,
     prod_files_by_mod: HashMap<&'a ModulePath, Vec<FileId>>,
+    prod_subtrees: HashSet<&'a ModulePath>,
+    subtree_exporting_mods: HashMap<&'a ModulePath, Vec<&'a ModulePath>>,
     explicit_imports_by_file_local: HashMap<FileId, HashMap<&'a str, Vec<&'a ImportDecl>>>,
+    wildcard_imports_by_file: HashMap<FileId, Vec<&'a ImportDecl>>,
     has_inline_test_imports_by_file: HashSet<FileId>,
     prod_types_by_mod_name: HashMap<(&'a ModulePath, &'a str), TypeId>,
     prod_default_type_by_mod: HashMap<&'a ModulePath, TypeId>,
@@ -128,7 +125,10 @@ impl<'a> TestCouplingIndex<'a> {
             codebase,
             max_reexport_depth,
             prod_files_by_mod: HashMap::new(),
+            prod_subtrees: HashSet::new(),
+            subtree_exporting_mods: HashMap::new(),
             explicit_imports_by_file_local: HashMap::new(),
+            wildcard_imports_by_file: HashMap::new(),
             has_inline_test_imports_by_file: HashSet::new(),
             prod_types_by_mod_name: HashMap::new(),
             prod_default_type_by_mod: HashMap::new(),
@@ -144,6 +144,8 @@ impl<'a> TestCouplingIndex<'a> {
             private_fields: HashMap::new(),
             visible_fields: HashMap::new(),
         };
+        let mut tree_prefixes: HashSet<&'a ModulePath> = HashSet::new();
+        let mut prod_mods_with_exports: HashSet<&'a ModulePath> = HashSet::new();
         for (idx, file) in codebase.files().iter().enumerate() {
             let file_id = FileId(idx);
             if !file.is_test_file() {
@@ -152,10 +154,19 @@ impl<'a> TestCouplingIndex<'a> {
                     .entry(&file.module_path)
                     .or_default()
                     .push(file_id);
+                if !file.exports.is_empty() {
+                    prod_mods_with_exports.insert(&file.module_path);
+                }
             }
             for imp in &file.imports {
                 if !file.is_test_file() && imp.in_test_module {
                     index.has_inline_test_imports_by_file.insert(file_id);
+                }
+                if imp.origin == ImportOrigin::Project
+                    && imp.target_scope == ImportTargetScope::ModuleTree
+                    && let Some(ref target) = imp.resolved_module
+                {
+                    tree_prefixes.insert(target);
                 }
                 if matches!(imp.kind, ImportKind::Default | ImportKind::Named) {
                     index
@@ -165,7 +176,41 @@ impl<'a> TestCouplingIndex<'a> {
                         .entry(imp.local_name())
                         .or_default()
                         .push(imp);
+                } else if imp.kind == ImportKind::Wildcard {
+                    index
+                        .wildcard_imports_by_file
+                        .entry(file_id)
+                        .or_default()
+                        .push(imp);
                 }
+            }
+            for exp in &file.exports {
+                if exp.origin == ExportOrigin::DirectInternal
+                    && exp.target_scope == ImportTargetScope::ModuleTree
+                    && let Some(ref target) = exp.source_module
+                {
+                    tree_prefixes.insert(target);
+                }
+            }
+        }
+        if !tree_prefixes.is_empty() {
+            for &mod_path in index.prod_files_by_mod.keys() {
+                let has_exports = prod_mods_with_exports.contains(mod_path);
+                for &prefix in &tree_prefixes {
+                    if mod_path.is_same_or_child_of(prefix) {
+                        index.prod_subtrees.insert(prefix);
+                        if has_exports {
+                            index
+                                .subtree_exporting_mods
+                                .entry(prefix)
+                                .or_default()
+                                .push(mod_path);
+                        }
+                    }
+                }
+            }
+            for mods in index.subtree_exporting_mods.values_mut() {
+                mods.sort_unstable();
             }
         }
         index.index_types();
@@ -189,6 +234,22 @@ impl<'a> TestCouplingIndex<'a> {
         self.explicit_imports_by_file_local
             .get(&file_id)
             .and_then(|by_name| by_name.get(local_name))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn wildcard_imports_for(&self, file_id: FileId) -> &[&'a ImportDecl] {
+        self.wildcard_imports_by_file
+            .get(&file_id)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    pub(super) fn has_prod_subtree(&self, prefix: &ModulePath) -> bool {
+        self.prod_subtrees.contains(prefix)
+    }
+
+    pub(super) fn subtree_exporting_mods(&self, prefix: &ModulePath) -> &[&'a ModulePath] {
+        self.subtree_exporting_mods
+            .get(prefix)
             .map_or(&[], Vec::as_slice)
     }
 
@@ -446,18 +507,25 @@ impl<'a> TestCouplingIndex<'a> {
                 {
                     return Vec::new();
                 }
-                if let Some(imported) = imports::ImportResolver::new(self, self.max_reexport_depth)
-                    .resolve_imported_free_funcs(
-                        caller.file_id,
-                        self.is_test_func(caller),
-                        call.callee.as_str(),
-                    )
-                {
+                let resolver = imports::ImportResolver::new(self, self.max_reexport_depth);
+                if let Some(imported) = resolver.resolve_imported_free_funcs(
+                    caller.file_id,
+                    self.is_test_func(caller),
+                    call.callee.as_str(),
+                ) {
                     return imported.funcs;
                 }
                 let in_mod = self.prod_free_in_mod(&caller.module_path, call.callee.as_str());
                 if !in_mod.is_empty() {
                     return in_mod.to_vec();
+                }
+                let wildcard = resolver.resolve_wildcard_free_funcs(
+                    caller.file_id,
+                    self.is_test_func(caller),
+                    call.callee.as_str(),
+                );
+                if !wildcard.is_empty() {
+                    return wildcard;
                 }
                 if self
                     .codebase

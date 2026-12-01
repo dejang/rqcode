@@ -1,12 +1,15 @@
 use super::TestCouplingIndex;
 use crate::ast::ModulePath;
 use crate::ast::codebase::{FileId, FuncId};
-use crate::ast::item::{ExportOrigin, ImportDecl, ImportKind, ImportOrigin, Visibility};
+use crate::ast::item::{
+    ExportOrigin, ImportDecl, ImportKind, ImportOrigin, ImportTargetScope, Visibility,
+};
 use std::collections::HashSet;
 
 #[derive(Default)]
 struct ExportWalk {
     visited: HashSet<(ModulePath, String, bool)>,
+    visited_subtrees: HashSet<(ModulePath, String)>,
     out: Vec<FuncId>,
     depth_exhausted: bool,
 }
@@ -35,6 +38,19 @@ impl<'r, 'a> ImportResolver<'r, 'a> {
         }
     }
 
+    fn import_in_scope(&self, file_id: FileId, caller_is_test: bool, imp: &ImportDecl) -> bool {
+        let file = self.index.codebase().file(file_id);
+        if file.is_test_file() {
+            true
+        } else if !caller_is_test {
+            !imp.in_test_module
+        } else if self.index.file_has_inline_test_imports(file_id) {
+            imp.in_test_module
+        } else {
+            !imp.in_test_module
+        }
+    }
+
     /// Resolve free-function calls bound by explicit (`Default` or `Named`) imports in `file_id`.
     ///
     /// Returns `None` when no matching explicit import binds `local_name`, allowing the caller
@@ -52,36 +68,29 @@ impl<'r, 'a> ImportResolver<'r, 'a> {
             return None;
         }
         let file = self.index.codebase().file(file_id);
-        let has_inline_test_imports = self.index.file_has_inline_test_imports(file_id);
-        let matches_scope = |imp: &ImportDecl| -> bool {
-            if file.is_test_file() {
-                true
-            } else if !caller_is_test {
-                !imp.in_test_module
-            } else if has_inline_test_imports {
-                imp.in_test_module
-            } else {
-                !imp.in_test_module
-            }
-        };
 
         let mut matched_any = false;
         let mut all_definitive = true;
         let mut targets = Vec::new();
         for &imp in candidates {
-            if !matches_scope(imp) {
+            if !self.import_in_scope(file_id, caller_is_test, imp) {
                 continue;
             }
             matched_any = true;
             if let Some(ref target_mod) = imp.resolved_module {
                 let is_default = imp.kind == ImportKind::Default;
-                let (found, depth_exhausted) = self.resolve_module_export_with_status(
-                    target_mod,
-                    imp.symbol.as_str(),
-                    is_default,
-                );
+                let (found, depth_exhausted, known_mod) =
+                    if imp.target_scope == ImportTargetScope::ModuleTree && !is_default {
+                        self.resolve_subtree_export_with_status(target_mod, imp.symbol.as_str())
+                    } else {
+                        let (f, d) = self.resolve_module_export_with_status(
+                            target_mod,
+                            imp.symbol.as_str(),
+                            is_default,
+                        );
+                        (f, d, self.index.has_prod_module(target_mod))
+                    };
                 if found.is_empty() {
-                    let known_mod = self.index.has_prod_module(target_mod);
                     let mut fallback_hit = false;
                     if !(is_default && known_mod)
                         && let Some(fid) =
@@ -118,6 +127,44 @@ impl<'r, 'a> ImportResolver<'r, 'a> {
         })
     }
 
+    /// Resolve free-function calls brought into scope by wildcard imports (such as Rust
+    /// `use foo::*;` or Swift `import MyTarget`).
+    pub(super) fn resolve_wildcard_free_funcs(
+        &self,
+        file_id: FileId,
+        caller_is_test: bool,
+        local_name: &str,
+    ) -> Vec<FuncId> {
+        let wildcards = self.index.wildcard_imports_for(file_id);
+        if wildcards.is_empty() {
+            return Vec::new();
+        }
+        let caller_mod = &self.index.codebase().file(file_id).module_path;
+        let mut targets = Vec::new();
+        for &imp in wildcards {
+            if imp.origin != ImportOrigin::Project
+                || !self.import_in_scope(file_id, caller_is_test, imp)
+            {
+                continue;
+            }
+            let Some(ref target_mod) = imp.resolved_module else {
+                continue;
+            };
+            if imp.target_scope == ImportTargetScope::ModuleTree {
+                let (found, _, _) = self.resolve_subtree_export_with_status(target_mod, local_name);
+                targets.extend(found.into_iter().filter(|&fid| {
+                    self.index
+                        .is_callable_from(self.index.codebase().func(fid), caller_mod)
+                }));
+            } else {
+                targets.extend(self.resolve_module_export(target_mod, local_name, false));
+            }
+        }
+        targets.sort_unstable();
+        targets.dedup();
+        targets
+    }
+
     /// Resolve a symbol (or default export) exported by `module`, following up to
     /// `self.max_reexport_depth` barrel hops across direct hits, renamed local exports,
     /// named/wildcard re-exports, and two-step `ImportedBinding` exports.
@@ -144,16 +191,64 @@ impl<'r, 'a> ImportResolver<'r, 'a> {
         (walk.out, walk.depth_exhausted)
     }
 
+    fn resolve_subtree_export_with_status(
+        &self,
+        prefix: &ModulePath,
+        symbol: &str,
+    ) -> (Vec<FuncId>, bool, bool) {
+        if !self.index.has_prod_subtree(prefix) {
+            return (Vec::new(), false, false);
+        }
+        let mut walk = ExportWalk::default();
+        self.resolve_subtree_export_recursive(prefix, symbol, 0, &mut walk);
+        walk.out.sort_unstable();
+        walk.out.dedup();
+        (walk.out, walk.depth_exhausted, true)
+    }
+
+    fn resolve_subtree_export_recursive(
+        &self,
+        prefix: &ModulePath,
+        symbol: &str,
+        depth: usize,
+        walk: &mut ExportWalk,
+    ) {
+        if depth > self.max_reexport_depth {
+            walk.depth_exhausted = true;
+            return;
+        }
+        if !walk
+            .visited_subtrees
+            .insert((prefix.clone(), symbol.to_string()))
+        {
+            return;
+        }
+        for &fid in self.index.prod_free_named(symbol) {
+            if self
+                .index
+                .codebase()
+                .func(fid)
+                .module_path
+                .is_same_or_child_of(prefix)
+            {
+                walk.out.push(fid);
+            }
+        }
+        for &exporting_mod in self.index.subtree_exporting_mods(prefix) {
+            self.resolve_module_export_recursive(exporting_mod, symbol, false, depth, walk);
+        }
+    }
+
     /// Resolve identifier targets for production reachability and caller scopes.
     ///
-    /// Includes explicit import targets and same-module free functions. Skips the global
-    /// name-based `prod_free_named` fallback only when a same-module definition exists (so a
-    /// private same-module helper does not keep an unimported cross-module function of the same
-    /// name alive) or when every matching explicit import resolved definitively (a `StandardValue`
-    /// package, a concrete target, or a known production module whose bounded export walk
-    /// completed). Unresolved `Project` / `ExternalBoundary` imports (such as ambiguous `@/`
-    /// path aliases) retain the conservative global fallback so production edges are never lost.
-    /// When `include_methods` is true, also includes callable named methods.
+    /// Includes explicit import targets, same-module free functions, and wildcard import targets.
+    /// Skips the global name-based `prod_free_named` fallback only when a same-module definition
+    /// exists (so a private same-module helper does not keep an unimported cross-module function
+    /// of the same name alive) or when every matching explicit import resolved definitively (a
+    /// `StandardValue` package, a concrete target, or a known production module whose bounded
+    /// export walk completed). Unresolved `Project` / `ExternalBoundary` imports (such as
+    /// ambiguous `@/` path aliases) retain the conservative global fallback so production edges
+    /// are never lost. When `include_methods` is true, also includes callable named methods.
     pub(super) fn ident_targets(
         &self,
         file_id: FileId,
@@ -165,12 +260,14 @@ impl<'r, 'a> ImportResolver<'r, 'a> {
         let mut targets = Vec::new();
         let imported = self.resolve_imported_free_funcs(file_id, caller_is_test, ident);
         let in_mod = self.index.prod_free_in_mod(module_path, ident);
+        let wildcard = self.resolve_wildcard_free_funcs(file_id, caller_is_test, ident);
         let definitive_import = imported.as_ref().is_some_and(|res| res.definitive);
         if let Some(ref res) = imported {
             targets.extend_from_slice(&res.funcs);
         }
         targets.extend_from_slice(in_mod);
-        if !definitive_import && in_mod.is_empty() {
+        targets.extend_from_slice(&wildcard);
+        if !definitive_import && in_mod.is_empty() && wildcard.is_empty() {
             for &fid in self.index.prod_free_named(ident) {
                 if self
                     .index
@@ -239,19 +336,31 @@ impl<'r, 'a> ImportResolver<'r, 'a> {
                     continue;
                 }
                 if let Some(ref src_mod) = exp.source_module {
+                    let is_tree = exp.target_scope == ImportTargetScope::ModuleTree;
                     if is_bare_wildcard {
-                        self.resolve_module_export_recursive(
-                            src_mod,
-                            symbol,
-                            false,
-                            depth + 1,
-                            walk,
-                        );
+                        if is_tree {
+                            self.resolve_subtree_export_recursive(src_mod, symbol, depth + 1, walk);
+                        } else {
+                            self.resolve_module_export_recursive(
+                                src_mod,
+                                symbol,
+                                false,
+                                depth + 1,
+                                walk,
+                            );
+                        }
                     } else if exp.symbol == "default" {
                         self.resolve_module_export_recursive(
                             src_mod,
                             "default",
                             true,
+                            depth + 1,
+                            walk,
+                        );
+                    } else if is_tree {
+                        self.resolve_subtree_export_recursive(
+                            src_mod,
+                            exp.symbol.as_str(),
                             depth + 1,
                             walk,
                         );
@@ -291,6 +400,14 @@ impl<'r, 'a> ImportResolver<'r, 'a> {
                     ImportKind::Default => {
                         self.resolve_module_export_recursive(
                             src_mod, "default", true, next_depth, walk,
+                        );
+                    }
+                    ImportKind::Named if imp.target_scope == ImportTargetScope::ModuleTree => {
+                        self.resolve_subtree_export_recursive(
+                            src_mod,
+                            imp.symbol.as_str(),
+                            next_depth,
+                            walk,
                         );
                     }
                     ImportKind::Named => {

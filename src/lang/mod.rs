@@ -3,6 +3,7 @@ pub(crate) mod common;
 pub mod rust;
 pub mod swift;
 pub mod typescript;
+pub(crate) mod workspace_util;
 
 use crate::ast::{FileAst, FileRole, LanguageId, LanguageSpec, ModulePath, SyntaxTree};
 use std::collections::HashSet;
@@ -49,6 +50,15 @@ pub trait LanguageFrontend: Send + Sync {
         let role = self.file_role(tree.relative_path());
         self.extract_module(tree, module_path, role)
     }
+
+    /// Optional workspace-level resolution pass invoked after all files are parsed and before
+    /// [`crate::ast::codebase::Codebase::build`]. `manifest_root` is `Some` for disk-backed
+    /// projects and `None` for purely in-memory source trees.
+    ///
+    /// Implementations must be idempotent: `Analyzer::parse_codebase` re-invokes this pass
+    /// for a language when any of its files is re-extracted after a manifest-driven `FileRole`
+    /// change.
+    fn resolve_workspace(&self, _manifest_root: Option<&Path>, _files: &mut [FileAst]) {}
 }
 
 /// Registry of active language frontends, allowing polyglot expansion without touching rules.
@@ -67,7 +77,7 @@ impl LanguageRegistry {
     #[must_use]
     pub fn with_defaults() -> Self {
         let mut registry = Self::empty();
-        registry.register(Box::new(rust::RustFrontend));
+        registry.register(Box::new(rust::RustFrontend::new()));
         registry.register(Box::new(typescript::TypeScriptFrontend::new()));
         registry.register(Box::new(swift::SwiftFrontend::new()));
         registry
@@ -122,6 +132,12 @@ impl LanguageRegistry {
             }
         }
         excludes
+    }
+
+    pub(crate) fn resolve_workspaces(&self, manifest_root: Option<&Path>, files: &mut [FileAst]) {
+        for frontend in &self.frontends {
+            frontend.resolve_workspace(manifest_root, files);
+        }
     }
 }
 

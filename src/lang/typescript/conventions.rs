@@ -1,12 +1,13 @@
 use crate::ast::{FileRole, ModulePath};
 use std::path::{Component, Path};
 
-/// Injectable layout, test-marker, React/TSX wrapper, and boundary package
-/// conventions for [`super::TypeScriptFrontend`].
+/// Injectable layout, test-marker, React/TSX wrapper, boundary package, and
+/// workspace manifest conventions for [`super::TypeScriptFrontend`].
 #[derive(Debug, Clone)]
 pub struct TypeScriptConventions {
     pub extensions: Vec<String>,
     pub tsx_extensions: Vec<String>,
+    pub js_source_extensions: Vec<String>,
     pub ambient_declaration_suffixes: Vec<String>,
     pub top_level_integration_test_dirs: Vec<String>,
     pub nested_unit_test_dirs: Vec<String>,
@@ -26,6 +27,14 @@ pub struct TypeScriptConventions {
     pub external_boundary_packages: Vec<String>,
     pub asset_extensions: Vec<String>,
     pub asset_component_queries: Vec<String>,
+    pub tsconfig_filename: String,
+    pub package_manifest_filename: String,
+    pub workspace_skip_dirs: Vec<String>,
+    pub dependency_sections: Vec<String>,
+    pub default_package_entries: Vec<String>,
+    pub export_conditions: Vec<String>,
+    pub max_manifest_bytes: u64,
+    pub max_tsconfig_depth: usize,
 }
 
 fn owned_list(items: &[&str]) -> Vec<String> {
@@ -96,6 +105,7 @@ impl Default for TypeScriptConventions {
         Self {
             extensions: owned_list(&["ts", "tsx", "mts", "cts"]),
             tsx_extensions: owned_list(&["tsx"]),
+            js_source_extensions: owned_list(&["js", "jsx", "mjs", "cjs"]),
             ambient_declaration_suffixes: owned_list(&[".d.ts", ".d.mts", ".d.cts"]),
             top_level_integration_test_dirs: owned_list(&["tests", "__tests__", "e2e"]),
             nested_unit_test_dirs: owned_list(&["__tests__", "__mocks__"]),
@@ -154,6 +164,29 @@ impl Default for TypeScriptConventions {
                 ".mp4", ".webm", ".wasm", ".json",
             ]),
             asset_component_queries: owned_list(&["react"]),
+            tsconfig_filename: String::from("tsconfig.json"),
+            package_manifest_filename: String::from("package.json"),
+            workspace_skip_dirs: owned_list(&[
+                "node_modules",
+                ".git",
+                "target",
+                "dist",
+                "build",
+                ".next",
+                "coverage",
+            ]),
+            dependency_sections: owned_list(&[
+                "dependencies",
+                "devDependencies",
+                "peerDependencies",
+                "optionalDependencies",
+            ]),
+            default_package_entries: owned_list(&["./src/index", "./index"]),
+            export_conditions: owned_list(&[
+                "types", "import", "default", "require", "module", "browser", "node",
+            ]),
+            max_manifest_bytes: 1024 * 1024,
+            max_tsconfig_depth: 32,
         }
     }
 }

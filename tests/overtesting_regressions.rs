@@ -30,7 +30,7 @@ fn parse_file(frontend: &dyn LanguageFrontend, rel: &str, src: &str) -> (SyntaxT
 
 #[test]
 fn rust_and_ts_bare_identifiers_do_not_misbind_to_owner_fields() -> Result<(), Box<dyn Error>> {
-    let rust = RustFrontend;
+    let rust = RustFrontend::new();
     let (r_tree, r_file) = parse_file(
         &rust,
         "src/service.rs",

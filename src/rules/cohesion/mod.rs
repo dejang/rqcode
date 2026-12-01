@@ -98,14 +98,14 @@ impl Rule for CohesionRule {
             return Vec::new();
         }
         let mut diagnostics = Vec::new();
-        if cfg.boundaries.flag_cyclic_modules || cfg.crossing.enabled {
-            let module_graph = graph::ModuleGraph::build(codebase);
-            if cfg.boundaries.flag_cyclic_modules {
-                diagnostics.extend(module_graph.check_cyclic_modules(cfg));
-            }
-            if cfg.crossing.enabled {
-                diagnostics.extend(module_graph.check_architectural_crossings(cfg));
-            }
+        if cfg.boundaries.flag_cyclic_modules {
+            diagnostics.extend(graph::check_cyclic_modules(codebase.module_graph(), cfg));
+        }
+        if cfg.crossing.enabled {
+            diagnostics.extend(graph::check_architectural_crossings(
+                codebase.module_graph(),
+                cfg,
+            ));
         }
         if cfg.boundaries.flag_leaky_boundaries {
             diagnostics.extend(boundaries::check_leaky_boundaries(codebase, cfg));

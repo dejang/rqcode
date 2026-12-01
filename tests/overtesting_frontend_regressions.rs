@@ -38,7 +38,7 @@ enabled = true
 
 #[test]
 fn rust_inline_and_external_module_resolution_regressions() -> Result<(), Box<dyn Error>> {
-    let rust = RustFrontend;
+    let rust = RustFrontend::new();
 
     // 1. Sealed-trait pattern in src/lib.rs: impl sealed::Sealed for X resolves to crate::sealed::Sealed.
     let (_, lib_ast) = parse_file(

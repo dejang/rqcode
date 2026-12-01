@@ -32,7 +32,7 @@ fn build_codebase(files: &[(&str, &str)]) -> Codebase {
             }
             _ => {
                 let tree = SyntaxTree::parse(path, path, rust_language_spec(), src);
-                let ast = RustFrontend.extract(&tree, Path::new("."));
+                let ast = RustFrontend::new().extract(&tree, Path::new("."));
                 (tree, ast)
             }
         };

@@ -7,6 +7,7 @@ mod extract;
 mod members;
 mod normalize;
 mod syntax;
+mod workspace;
 
 use self::extract::SwiftExtractor;
 use crate::ast::{
@@ -74,11 +75,19 @@ pub fn swift_language_spec() -> LanguageSpec {
     LanguageSpec::new(Arc::new(SwiftGrammar))
 }
 
-/// Injectable layout, test-marker, and standard container wrapper conventions for [`SwiftFrontend`].
+/// Injectable layout, manifest, test-marker, and standard container wrapper conventions for
+/// [`SwiftFrontend`].
 #[derive(Debug, Clone)]
 pub struct SwiftConventions {
+    pub manifest_filename: String,
+    pub max_manifest_bytes: u64,
     pub source_roots: Vec<String>,
     pub test_roots: Vec<String>,
+    pub plugin_roots: Vec<String>,
+    pub library_target_kinds: Vec<String>,
+    pub executable_target_kinds: Vec<String>,
+    pub plugin_target_kinds: Vec<String>,
+    pub test_target_kinds: Vec<String>,
     pub integration_test_dirs: Vec<String>,
     pub integration_test_dir_suffixes: Vec<String>,
     pub unit_test_target_suffixes: Vec<String>,
@@ -93,12 +102,58 @@ pub struct SwiftConventions {
     pub transparent_type_wrappers: Vec<String>,
 }
 
+impl SwiftConventions {
+    pub(super) fn is_test_root(&self, dir: &str) -> bool {
+        self.test_roots.iter().any(|r| r == dir)
+    }
+
+    pub(super) fn is_integration_test_dir(&self, dir: &str) -> bool {
+        self.integration_test_dirs.iter().any(|d| d == dir)
+            || self
+                .integration_test_dir_suffixes
+                .iter()
+                .any(|suffix| dir.ends_with(suffix))
+    }
+
+    pub(super) fn strip_test_target_suffix<'a>(&self, dir: &'a str) -> Option<&'a str> {
+        if self.is_integration_test_dir(dir) || self.is_test_root(dir) {
+            return None;
+        }
+        for suffix in &self.unit_test_target_suffixes {
+            if let Some(stem) = dir.strip_suffix(suffix.as_str())
+                && !stem.is_empty()
+            {
+                return Some(stem);
+            }
+        }
+        None
+    }
+
+    pub(super) fn strip_test_stem<'a>(&self, stem: &'a str) -> &'a str {
+        for suffix in &self.test_stem_suffixes {
+            if let Some(stripped) = stem.strip_suffix(suffix.as_str())
+                && !stripped.is_empty()
+            {
+                return stripped;
+            }
+        }
+        stem
+    }
+}
+
 impl Default for SwiftConventions {
     fn default() -> Self {
         let to_vec = |items: &[&str]| items.iter().map(|s| (*s).to_string()).collect();
         Self {
+            manifest_filename: String::from("Package.swift"),
+            max_manifest_bytes: 1024 * 1024,
             source_roots: to_vec(&["Sources"]),
             test_roots: to_vec(&["Tests"]),
+            plugin_roots: to_vec(&["Plugins"]),
+            library_target_kinds: to_vec(&["target", "macro", "systemLibrary", "binaryTarget"]),
+            executable_target_kinds: to_vec(&["executableTarget"]),
+            plugin_target_kinds: to_vec(&["plugin"]),
+            test_target_kinds: to_vec(&["testTarget"]),
             integration_test_dirs: to_vec(&[
                 "tests",
                 "e2e",
@@ -152,10 +207,6 @@ impl SwiftFrontend {
         self.conventions.source_roots.iter().any(|r| r == dir)
     }
 
-    fn is_test_root(&self, dir: &str) -> bool {
-        self.conventions.test_roots.iter().any(|r| r == dir)
-    }
-
     fn is_entrypoint_file(&self, file_name: &str) -> bool {
         self.conventions
             .entrypoint_files
@@ -163,47 +214,10 @@ impl SwiftFrontend {
             .any(|f| f == file_name)
     }
 
-    fn is_integration_test_dir(&self, dir: &str) -> bool {
-        self.conventions
-            .integration_test_dirs
-            .iter()
-            .any(|d| d == dir)
-            || self
-                .conventions
-                .integration_test_dir_suffixes
-                .iter()
-                .any(|suffix| dir.ends_with(suffix))
-    }
-
-    fn strip_test_target_suffix<'a>(&self, dir: &'a str) -> Option<&'a str> {
-        if self.is_integration_test_dir(dir) || self.is_test_root(dir) {
-            return None;
-        }
-        for suffix in &self.conventions.unit_test_target_suffixes {
-            if let Some(stem) = dir.strip_suffix(suffix.as_str())
-                && !stem.is_empty()
-            {
-                return Some(stem);
-            }
-        }
-        None
-    }
-
-    fn strip_test_stem<'a>(&self, stem: &'a str) -> &'a str {
-        for suffix in &self.conventions.test_stem_suffixes {
-            if let Some(stripped) = stem.strip_suffix(suffix.as_str())
-                && !stripped.is_empty()
-            {
-                return stripped;
-            }
-        }
-        stem
-    }
-
     fn resolve_root_prefix(&self, components: &[&str], segments: &mut Vec<String>) -> usize {
         let dirs = &components[..components.len().saturating_sub(1)];
         let source_idx = dirs.iter().position(|&d| self.is_source_root(d));
-        let test_idx = dirs.iter().position(|&d| self.is_test_root(d));
+        let test_idx = dirs.iter().position(|&d| self.conventions.is_test_root(d));
 
         if let Some(s_idx) = source_idx
             && test_idx.is_none_or(|t_idx| s_idx < t_idx)
@@ -212,7 +226,7 @@ impl SwiftFrontend {
         }
         if let Some(t_idx) = test_idx
             && let Some(&target_dir) = dirs.get(t_idx + 1)
-            && let Some(target) = self.strip_test_target_suffix(target_dir)
+            && let Some(target) = self.conventions.strip_test_target_suffix(target_dir)
         {
             segments.push(target.to_string());
             return t_idx + 2;
@@ -220,7 +234,7 @@ impl SwiftFrontend {
         if let Some((idx, target)) = dirs
             .iter()
             .enumerate()
-            .find_map(|(i, &d)| self.strip_test_target_suffix(d).map(|t| (i, t)))
+            .find_map(|(i, &d)| self.conventions.strip_test_target_suffix(d).map(|t| (i, t)))
         {
             segments.push(target.to_string());
             return idx + 1;
@@ -258,7 +272,7 @@ impl LanguageFrontend for SwiftFrontend {
                     .find_map(|ext| comp.strip_suffix(&format!(".{ext}")))
                     .unwrap_or(comp);
                 let stem = if is_test {
-                    self.strip_test_stem(without_ext)
+                    self.conventions.strip_test_stem(without_ext)
                 } else {
                     without_ext
                 };
@@ -288,7 +302,9 @@ impl LanguageFrontend for SwiftFrontend {
         // Production code under `Sources/` (root or nested package `Packages/*/Sources/`) is
         // never classified as a test even if a file is named `ProductSpec.swift` or `LoadTest.swift`.
         let earliest_root = dirs.iter().find(|&&d| {
-            self.is_source_root(d) || self.is_test_root(d) || self.is_integration_test_dir(d)
+            self.is_source_root(d)
+                || self.conventions.is_test_root(d)
+                || self.conventions.is_integration_test_dir(d)
         });
         if earliest_root.is_some_and(|&d| self.is_source_root(d)) {
             return if self.is_entrypoint_file(file_name) {
@@ -298,13 +314,16 @@ impl LanguageFrontend for SwiftFrontend {
             };
         }
 
-        if dirs.iter().any(|&d| self.is_integration_test_dir(d)) {
+        if dirs
+            .iter()
+            .any(|&d| self.conventions.is_integration_test_dir(d))
+        {
             return FileRole::IntegrationTest;
         }
-        if let Some(t_idx) = dirs.iter().position(|&d| self.is_test_root(d)) {
+        if let Some(t_idx) = dirs.iter().position(|&d| self.conventions.is_test_root(d)) {
             return if dirs
                 .get(t_idx + 1)
-                .and_then(|&target| self.strip_test_target_suffix(target))
+                .and_then(|&target| self.conventions.strip_test_target_suffix(target))
                 .is_some()
             {
                 FileRole::UnitTest
@@ -314,7 +333,7 @@ impl LanguageFrontend for SwiftFrontend {
         }
         if dirs
             .iter()
-            .any(|&target| self.strip_test_target_suffix(target).is_some())
+            .any(|&target| self.conventions.strip_test_target_suffix(target).is_some())
         {
             return FileRole::UnitTest;
         }
@@ -353,6 +372,10 @@ impl LanguageFrontend for SwiftFrontend {
         role: FileRole,
     ) -> FileAst {
         SwiftExtractor::new(tree, module_path, role, &self.conventions).extract_file()
+    }
+
+    fn resolve_workspace(&self, manifest_root: Option<&Path>, files: &mut [FileAst]) {
+        workspace::resolve_workspace(manifest_root, files, &self.conventions);
     }
 }
 

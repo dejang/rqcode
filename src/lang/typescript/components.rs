@@ -6,7 +6,7 @@ use super::props;
 use super::syntax;
 use crate::ast::item::{
     ExportBinding, ExportDecl, ExportOrigin, FunctionDecl, FunctionRole, ImportDecl, ImportKind,
-    ImportOrigin, TypeDecl, TypeRef, Visibility,
+    ImportOrigin, ImportTargetScope, TypeDecl, TypeRef, Visibility,
 };
 use crate::ast::{FileRole, ModulePath, SyntaxTree};
 use crate::diagnostic::Span;
@@ -161,8 +161,10 @@ pub(super) fn build_lazy_import_and_export(
 ) -> (ImportDecl, Option<ExportDecl>) {
     let import = ImportDecl {
         resolved_module: Some(target_mod.clone()),
+        raw_specifier: None,
         module_segments: target_mod.segments().to_vec(),
         kind: ImportKind::Default,
+        target_scope: ImportTargetScope::ExactModule,
         symbol: name.clone(),
         alias: None,
         in_test_module: false,
@@ -172,6 +174,8 @@ pub(super) fn build_lazy_import_and_export(
     };
     let export = (visibility == Visibility::Public).then(|| ExportDecl {
         source_module: None,
+        raw_source_specifier: None,
+        target_scope: ImportTargetScope::ExactModule,
         symbol: name.clone(),
         exported_name: if is_default_export {
             String::from("default")
@@ -210,6 +214,8 @@ pub(super) fn find_exported_call_target(
 pub(super) fn local_default_export_decl(symbol: String, span: Span) -> ExportDecl {
     ExportDecl {
         source_module: None,
+        raw_source_specifier: None,
+        target_scope: ImportTargetScope::ExactModule,
         symbol,
         exported_name: String::from("default"),
         is_default: true,
@@ -277,8 +283,10 @@ fn collect_top_level_dynamic_imports_into(
         let target_key = target_mod.to_string();
         let decl = ImportDecl {
             resolved_module: Some(target_mod.clone()),
+            raw_specifier: None,
             module_segments: target_mod.segments().to_vec(),
             kind: ImportKind::Default,
+            target_scope: ImportTargetScope::ExactModule,
             symbol: target_key.clone(),
             alias: None,
             in_test_module: false,

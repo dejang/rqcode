@@ -1,6 +1,7 @@
 use super::SwiftNode;
 use crate::ast::item::{
-    ExportDecl, ExportOrigin, ImportDecl, ImportKind, ParamAccess, ParamDecl, TypeRef, Visibility,
+    ExportDecl, ExportOrigin, ImportDecl, ImportKind, ImportTargetScope, ParamAccess, ParamDecl,
+    TypeRef, Visibility,
 };
 use crate::ast::{ModulePath, SyntaxTree};
 use crate::lang::common;
@@ -481,9 +482,12 @@ pub(super) fn parse_import_declaration(
 
     if has_import_kind && segments.len() >= 2 {
         let symbol = segments.pop()?;
+        let raw_specifier = Some(segments.join("."));
         let resolved = ModulePath::new(segments.clone());
         let reexport = is_exported.then(|| ExportDecl {
             source_module: Some(resolved.clone()),
+            raw_source_specifier: raw_specifier.clone(),
+            target_scope: ImportTargetScope::ModuleTree,
             symbol: symbol.clone(),
             exported_name: symbol.clone(),
             is_default: false,
@@ -492,14 +496,15 @@ pub(super) fn parse_import_declaration(
             origin: ExportOrigin::DirectInternal,
             span: span.clone(),
         });
-        let origin = super::coupling::classify_import_origin(
-            segments.first().map_or("", String::as_str),
-        );
+        let origin =
+            super::coupling::classify_import_origin(segments.first().map_or("", String::as_str));
         return Some(ParsedImport {
             import: ImportDecl {
                 resolved_module: Some(resolved),
+                raw_specifier,
                 module_segments: segments,
                 kind: ImportKind::Named,
+                target_scope: ImportTargetScope::ModuleTree,
                 symbol,
                 alias: None,
                 in_test_module: in_test_file,
@@ -511,9 +516,12 @@ pub(super) fn parse_import_declaration(
         });
     }
 
+    let raw_specifier = Some(segments.join("."));
     let resolved = ModulePath::new(segments.clone());
     let reexport = is_exported.then(|| ExportDecl {
         source_module: Some(resolved.clone()),
+        raw_source_specifier: raw_specifier.clone(),
+        target_scope: ImportTargetScope::ModuleTree,
         symbol: String::new(),
         exported_name: String::new(),
         is_default: false,
@@ -522,14 +530,15 @@ pub(super) fn parse_import_declaration(
         origin: ExportOrigin::DirectInternal,
         span: span.clone(),
     });
-    let origin = super::coupling::classify_import_origin(
-        segments.first().map_or("", String::as_str),
-    );
+    let origin =
+        super::coupling::classify_import_origin(segments.first().map_or("", String::as_str));
     Some(ParsedImport {
         import: ImportDecl {
             resolved_module: Some(resolved),
+            raw_specifier,
             module_segments: segments,
             kind: ImportKind::Wildcard,
+            target_scope: ImportTargetScope::ModuleTree,
             symbol: String::from("*"),
             alias: None,
             in_test_module: in_test_file,

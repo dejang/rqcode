@@ -27,6 +27,14 @@ pub struct ModuleMock {
     pub span: Span,
 }
 
+impl ModuleMock {
+    /// Update this mock's resolved target module and origin during workspace resolution.
+    pub fn resolve_to(&mut self, resolved_module: Option<ModulePath>, origin: ImportOrigin) {
+        self.resolved_module = resolved_module;
+        self.origin = origin;
+    }
+}
+
 /// Spy installed on a receiver method inside a test.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SpySite {

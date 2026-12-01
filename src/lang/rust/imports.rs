@@ -1,7 +1,9 @@
 use super::TsNode;
 use super::syntax;
 use crate::ast::SyntaxTree;
-use crate::ast::item::{ExportDecl, ExportOrigin, ImportDecl, ImportKind, Visibility};
+use crate::ast::item::{
+    ExportDecl, ExportOrigin, ImportDecl, ImportKind, ImportTargetScope, Visibility,
+};
 use crate::diagnostic::Span;
 
 struct UseContext<'a> {
@@ -60,6 +62,7 @@ impl<'a, 'b> RustImportExtractor<'a, 'b> {
             .resolve_import_module(&raw_segments, ctx.in_test_module);
         let origin =
             syntax::classify_import_origin(&raw_segments, resolved_module.as_ref(), &symbol);
+        let raw_specifier = (!raw_segments.is_empty()).then(|| raw_segments.join("::"));
         let module_segments = match &resolved_module {
             Some(resolved) => resolved.segments().to_vec(),
             None => raw_segments,
@@ -70,30 +73,37 @@ impl<'a, 'b> RustImportExtractor<'a, 'b> {
             symbol
         };
 
-        if let Some(reexport_vis) = ctx.reexport_visibility
-            && let Some(src_mod) = resolved_module.clone()
-        {
+        if let Some(reexport_vis) = ctx.reexport_visibility {
+            let exp_origin = if resolved_module.is_some() {
+                ExportOrigin::DirectInternal
+            } else {
+                ExportOrigin::DirectExternal
+            };
             if kind == ImportKind::Wildcard {
                 self.exports.push(ExportDecl {
-                    source_module: Some(src_mod),
+                    source_module: resolved_module.clone(),
+                    raw_source_specifier: raw_specifier.clone(),
+                    target_scope: ImportTargetScope::ExactModule,
                     symbol: String::new(),
                     exported_name: String::new(),
                     is_default: false,
                     is_wildcard: true,
                     visibility: reexport_vis,
-                    origin: ExportOrigin::DirectInternal,
+                    origin: exp_origin,
                     span: ctx.span.clone(),
                 });
             } else if !normalized_symbol.is_empty() {
                 let exported_name = alias.clone().unwrap_or_else(|| normalized_symbol.clone());
                 self.exports.push(ExportDecl {
-                    source_module: Some(src_mod),
+                    source_module: resolved_module.clone(),
+                    raw_source_specifier: raw_specifier.clone(),
+                    target_scope: ImportTargetScope::ExactModule,
                     symbol: normalized_symbol.clone(),
                     exported_name,
                     is_default: false,
                     is_wildcard: false,
                     visibility: reexport_vis,
-                    origin: ExportOrigin::DirectInternal,
+                    origin: exp_origin,
                     span: ctx.span.clone(),
                 });
             }
@@ -101,8 +111,10 @@ impl<'a, 'b> RustImportExtractor<'a, 'b> {
 
         self.imports.push(ImportDecl {
             resolved_module,
+            raw_specifier,
             module_segments,
             kind,
+            target_scope: ImportTargetScope::ExactModule,
             symbol: normalized_symbol,
             alias,
             in_test_module: ctx.in_test_module,

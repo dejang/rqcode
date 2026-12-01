@@ -7,6 +7,7 @@ mod imports;
 mod macro_tokens;
 mod normalize;
 mod syntax;
+mod workspace;
 
 use self::extract::RustExtractor;
 use crate::ast::{
@@ -78,7 +79,77 @@ pub fn rust_language_spec() -> LanguageSpec {
     LanguageSpec::new(Arc::new(RustGrammar))
 }
 
-pub struct RustFrontend;
+/// Layout and Cargo manifest conventions shared by [`RustFrontend`] and its workspace resolver.
+#[derive(Debug, Clone)]
+pub struct RustConventions {
+    pub manifest_file: &'static str,
+    pub extensions: &'static [&'static str],
+    pub source_root: &'static str,
+    pub integration_test_dirs: &'static [&'static str],
+    pub library_root_files: &'static [&'static str],
+    pub binary_entrypoint_files: &'static [&'static str],
+    pub transparent_stems: &'static [&'static str],
+    pub workspace_skip_dirs: &'static [&'static str],
+    pub dependency_sections: &'static [&'static str],
+    pub max_manifest_bytes: u64,
+}
+
+impl Default for RustConventions {
+    fn default() -> Self {
+        Self {
+            manifest_file: "Cargo.toml",
+            extensions: &["rs"],
+            source_root: "src",
+            integration_test_dirs: &["tests", "benches", "examples"],
+            library_root_files: &["lib.rs"],
+            binary_entrypoint_files: &["main.rs"],
+            transparent_stems: &["lib", "main", "mod"],
+            workspace_skip_dirs: &["target", ".git", "node_modules"],
+            dependency_sections: &["dependencies", "dev-dependencies", "build-dependencies"],
+            max_manifest_bytes: 1024 * 1024,
+        }
+    }
+}
+
+impl RustConventions {
+    pub(super) fn is_transparent_stem(&self, stem: &str) -> bool {
+        self.transparent_stems.contains(&stem)
+    }
+
+    pub(super) fn strip_extension<'a>(&self, file_name: &'a str) -> &'a str {
+        file_name
+            .rsplit_once('.')
+            .filter(|(_, ext)| self.extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)))
+            .map_or(file_name, |(stem, _)| stem)
+    }
+
+    pub(super) fn classify_file_role(&self, relative_path: &Path) -> FileRole {
+        common::classify_file_role(
+            relative_path,
+            self.integration_test_dirs,
+            &[],
+            self.library_root_files,
+            self.binary_entrypoint_files,
+        )
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RustFrontend {
+    conventions: RustConventions,
+}
+
+impl RustFrontend {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[must_use]
+    pub fn with_conventions(conventions: RustConventions) -> Self {
+        Self { conventions }
+    }
+}
 
 impl LanguageFrontend for RustFrontend {
     fn grammar(&self) -> LanguageSpec {
@@ -100,22 +171,18 @@ impl LanguageFrontend for RustFrontend {
         }
 
         let mut segments = Vec::new();
-        let start_idx = if components[0] == "src" {
+        let start_idx = if components[0] == self.conventions.source_root {
             segments.push("crate".to_string());
             1
         } else {
             0
         };
 
-        let last_idx = components.len() - 1;
-        for (i, comp) in components.iter().enumerate().skip(start_idx) {
-            if i == last_idx {
-                let stem = comp.strip_suffix(".rs").unwrap_or(comp);
-                if stem != "lib" && stem != "main" && stem != "mod" {
-                    segments.push(stem.to_string());
-                }
-            } else {
-                segments.push(comp.clone());
+        if let Some((last, dirs)) = components[start_idx..].split_last() {
+            segments.extend(dirs.iter().cloned());
+            let stem = self.conventions.strip_extension(last);
+            if !self.conventions.is_transparent_stem(stem) {
+                segments.push(stem.to_string());
             }
         }
 
@@ -127,13 +194,7 @@ impl LanguageFrontend for RustFrontend {
     }
 
     fn file_role(&self, relative_path: &Path) -> FileRole {
-        common::classify_file_role(
-            relative_path,
-            &["tests", "benches", "examples"],
-            &[],
-            &["lib.rs"],
-            &["main.rs"],
-        )
+        self.conventions.classify_file_role(relative_path)
     }
 
     fn extract_module(
@@ -144,22 +205,26 @@ impl LanguageFrontend for RustFrontend {
     ) -> FileAst {
         RustExtractor::new(tree, module_path).extract_file(role)
     }
+
+    fn resolve_workspace(&self, manifest_root: Option<&Path>, files: &mut [FileAst]) {
+        workspace::resolve_workspace(manifest_root, files, &self.conventions);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ast::item::{ImportKind, ParamAccess, TypeRef};
+    use crate::ast::item::{ExportOrigin, ImportKind, ParamAccess, TypeRef};
     use crate::ast::similarity::{EligibilityConfig, SimilarityCorpus};
 
     fn extract_rust(rel_path: &str, src: &str) -> FileAst {
         let tree = SyntaxTree::parse(rel_path, rel_path, rust_language_spec(), src);
-        RustFrontend.extract(&tree, Path::new("."))
+        RustFrontend::new().extract(&tree, Path::new("."))
     }
 
     #[test]
     fn infers_rust_module_paths_for_lib_mod_submodules_and_tests() {
-        let f = RustFrontend;
+        let f = RustFrontend::new();
         assert_eq!(
             f.module_path(Path::new("."), Path::new("src/lib.rs"))
                 .to_string(),
@@ -303,9 +368,10 @@ pub use external_crate::Logger as ExtLogger;
         assert_eq!(ast.imports[2].kind, ImportKind::Wildcard);
         assert_eq!(ast.imports[3].kind, ImportKind::Wildcard);
 
-        assert_eq!(ast.exports.len(), 3);
+        assert_eq!(ast.exports.len(), 4);
         assert_eq!(ast.exports[0].symbol, "Order");
         assert_eq!(ast.exports[0].exported_name, "Order");
+        assert_eq!(ast.exports[0].origin, ExportOrigin::DirectInternal);
         assert_eq!(
             ast.exports[0].source_module,
             Some(ModulePath::new(vec![
@@ -320,6 +386,14 @@ pub use external_crate::Logger as ExtLogger;
         assert_eq!(
             ast.exports[2].source_module,
             Some(ModulePath::new(vec!["crate".into(), "legacy".into()]))
+        );
+        assert_eq!(ast.exports[3].symbol, "Logger");
+        assert_eq!(ast.exports[3].exported_name, "ExtLogger");
+        assert_eq!(ast.exports[3].origin, ExportOrigin::DirectExternal);
+        assert_eq!(ast.exports[3].source_module, None);
+        assert_eq!(
+            ast.exports[3].raw_source_specifier.as_deref(),
+            Some("external_crate")
         );
     }
 }

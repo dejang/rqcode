@@ -74,6 +74,7 @@ impl SourceFile {
 pub struct SourceTree {
     root: PathBuf,
     files: Vec<SourceFile>,
+    disk_backed: bool,
 }
 
 impl SourceTree {
@@ -81,6 +82,7 @@ impl SourceTree {
         Self {
             root: root.into(),
             files,
+            disk_backed: false,
         }
     }
 
@@ -121,6 +123,7 @@ impl SourceTree {
             return Ok(Self {
                 root: root.parent().unwrap_or(root).to_path_buf(),
                 files,
+                disk_backed: true,
             });
         }
 
@@ -196,6 +199,7 @@ impl SourceTree {
         Ok(Self {
             root: canonical_root,
             files,
+            disk_backed: true,
         })
     }
 
@@ -207,6 +211,11 @@ impl SourceTree {
     #[must_use]
     pub fn files(&self) -> &[SourceFile] {
         &self.files
+    }
+
+    #[must_use]
+    pub const fn is_disk_backed(&self) -> bool {
+        self.disk_backed
     }
 }
 
@@ -232,5 +241,6 @@ mod tests {
 
         assert_eq!(tree.files().len(), 1);
         assert_eq!(tree.files()[0].relative_path(), Path::new("src/lib.rs"));
+        assert!(tree.is_disk_backed());
     }
 }

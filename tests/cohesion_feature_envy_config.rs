@@ -70,7 +70,7 @@ impl AlphaVault {
 }
 ";
     let tree = SyntaxTree::parse("src/sample.rs", "src/sample.rs", rust_language_spec(), src);
-    let file = RustFrontend.extract(&tree, Path::new("."));
+    let file = RustFrontend::new().extract(&tree, Path::new("."));
     let codebase = Codebase::build(vec![tree], vec![file]);
     let corpus = LexicalCorpus::build(&codebase, LexicalParams::default());
 

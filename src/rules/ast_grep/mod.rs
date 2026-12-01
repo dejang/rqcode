@@ -281,7 +281,7 @@ mod tests {
 
     fn parse_rust_codebase(rel_path: &str, src: &str) -> Codebase {
         let tree = SyntaxTree::parse(rel_path, rel_path, rust_language_spec(), src);
-        let ast = RustFrontend.extract(&tree, Path::new("."));
+        let ast = RustFrontend::new().extract(&tree, Path::new("."));
         Codebase::build(vec![tree], vec![ast])
     }
 
