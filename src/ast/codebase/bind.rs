@@ -1,94 +1,18 @@
+use super::call_resolve::FuncIndex;
 use super::model::{
     FileId, FuncId, IndexedFunc, IndexedType, ResolvedFieldInit, ResolvedInterfaceImpl,
     ResolvedParam, TypeId,
 };
-use super::resolve::TypeResolver;
+use super::resolve::{TypeLookupCtx, TypeResolver};
+use crate::ast::FileAst;
 use crate::ast::item::{CallKind, CallReceiver, FunctionDecl, InterfaceImplRole, TypeKind};
-use crate::ast::{FileAst, ModulePath};
 use std::collections::{HashMap, HashSet};
 
 /// Binds function declarations, local variables, and call receivers to resolved [`TypeId`]s.
 pub(super) struct FunctionBinder<'a> {
+    files: &'a [FileAst],
     resolver: TypeResolver<'a>,
     field_types: HashMap<(TypeId, &'a str), TypeId>,
-}
-
-struct ReturnTypeIndex {
-    prod_in_file: HashMap<(FileId, String), TypeId>,
-    test_in_file: HashMap<(FileId, String), TypeId>,
-    in_module: HashMap<(ModulePath, String), TypeId>,
-    global: HashMap<String, Option<TypeId>>,
-    method: HashMap<(TypeId, String), TypeId>,
-}
-
-impl ReturnTypeIndex {
-    fn build(functions: &[IndexedFunc]) -> Self {
-        let mut prod_in_file: HashMap<(FileId, String), TypeId> = HashMap::new();
-        let mut test_in_file: HashMap<(FileId, String), TypeId> = HashMap::new();
-        let mut in_module: HashMap<(ModulePath, String), TypeId> = HashMap::new();
-        let mut global: HashMap<String, Option<TypeId>> = HashMap::new();
-        let mut method: HashMap<(TypeId, String), TypeId> = HashMap::new();
-
-        for func in functions {
-            let Some(ret_ty) = func.resolved_return_type else {
-                continue;
-            };
-            if func.decl.is_free_function() {
-                if func.decl.role.is_test_code() {
-                    test_in_file.insert((func.file_id, func.decl.name.clone()), ret_ty);
-                } else {
-                    prod_in_file.insert((func.file_id, func.decl.name.clone()), ret_ty);
-                    in_module.insert((func.module_path.clone(), func.decl.name.clone()), ret_ty);
-                    global
-                        .entry(func.decl.name.clone())
-                        .and_modify(|slot| {
-                            if *slot != Some(ret_ty) {
-                                *slot = None;
-                            }
-                        })
-                        .or_insert(Some(ret_ty));
-                }
-            } else if let Some(owner_id) = func.resolved_owner
-                && !func.decl.role.is_test_code()
-            {
-                method.insert((owner_id, func.decl.name.clone()), ret_ty);
-            }
-        }
-
-        Self {
-            prod_in_file,
-            test_in_file,
-            in_module,
-            global,
-            method,
-        }
-    }
-
-    fn lookup_free(
-        &self,
-        file_id: FileId,
-        module: &ModulePath,
-        name: &str,
-        is_test_caller: bool,
-    ) -> Option<TypeId> {
-        let key = (file_id, name.to_string());
-        if is_test_caller && let Some(&tid) = self.test_in_file.get(&key) {
-            return Some(tid);
-        }
-        self.prod_in_file
-            .get(&key)
-            .copied()
-            .or_else(|| {
-                self.in_module
-                    .get(&(module.clone(), name.to_string()))
-                    .copied()
-            })
-            .or_else(|| self.global.get(name).copied().flatten())
-    }
-
-    fn lookup_method(&self, owner: TypeId, name: &str) -> Option<TypeId> {
-        self.method.get(&(owner, name.to_string())).copied()
-    }
 }
 
 struct FreeFuncTable {
@@ -135,14 +59,27 @@ impl<'a> FunctionBinder<'a> {
             .flat_map(|ty| ty.decl.fields.iter().map(move |field| (ty, field)))
             .filter_map(|(ty, field)| {
                 let ty_ref = field.type_name.as_ref()?;
-                let field_ty =
-                    resolver.resolve_type_ref(ty.file_id, &ty.module_path, Some(ty.id), ty_ref)?;
+                let ctx = TypeLookupCtx {
+                    file_id: ty.file_id,
+                    module_path: &ty.module_path,
+                    in_test: ty.decl.in_test_module || files[ty.file_id.0].is_test_file(),
+                };
+                let field_ty = resolver.resolve_type_ref(ctx, Some(ty.id), ty_ref)?;
                 Some(((ty.id, field.name.as_str()), field_ty))
             })
             .collect();
         Self {
+            files,
             resolver,
             field_types,
+        }
+    }
+
+    fn func_ctx<'b>(&self, func: &'b IndexedFunc) -> TypeLookupCtx<'b> {
+        TypeLookupCtx {
+            file_id: func.file_id,
+            module_path: &func.module_path,
+            in_test: func.decl.role.is_test_code() || self.files[func.file_id.0].is_test_file(),
         }
     }
 
@@ -154,18 +91,23 @@ impl<'a> FunctionBinder<'a> {
         decl: &FunctionDecl,
     ) -> IndexedFunc {
         let m = &file.module_path;
+        let ctx = TypeLookupCtx {
+            file_id,
+            module_path: m,
+            in_test: decl.role.is_test_code() || file.is_test_file(),
+        };
         let owner = decl
             .owner_type
             .as_deref()
-            .and_then(|o| self.resolver.resolve(file_id, m, o));
+            .and_then(|o| self.resolver.resolve(ctx, o));
         let resolved_interface = decl
             .interface_name
             .as_ref()
-            .and_then(|r| self.resolver.resolve_type_ref(file_id, m, owner, r));
+            .and_then(|r| self.resolver.resolve_type_ref(ctx, owner, r));
         let resolved_return_type = decl
             .return_type
             .as_ref()
-            .and_then(|r| self.resolver.resolve_type_ref(file_id, m, owner, r));
+            .and_then(|r| self.resolver.resolve_type_ref(ctx, owner, r));
         let resolved_params: Vec<ResolvedParam> = decl
             .params
             .iter()
@@ -174,7 +116,7 @@ impl<'a> FunctionBinder<'a> {
                 resolved_type: p
                     .type_name
                     .as_ref()
-                    .and_then(|r| self.resolver.resolve_type_ref(file_id, m, owner, r)),
+                    .and_then(|r| self.resolver.resolve_type_ref(ctx, owner, r)),
             })
             .collect();
 
@@ -188,7 +130,7 @@ impl<'a> FunctionBinder<'a> {
             if let Some(tid) = b
                 .type_name
                 .as_ref()
-                .and_then(|r| self.resolver.resolve_type_ref(file_id, m, owner, r))
+                .and_then(|r| self.resolver.resolve_type_ref(ctx, owner, r))
             {
                 resolved_local_types.insert(b.name.clone(), tid);
             }
@@ -198,7 +140,7 @@ impl<'a> FunctionBinder<'a> {
         let mut resolved_constructions = Vec::new();
         let mut has_unresolved_constructions = false;
         for c in &decl.constructed_types {
-            if let Some(tid) = self.resolver.resolve_type_ref(file_id, m, owner, c) {
+            if let Some(tid) = self.resolver.resolve_type_ref(ctx, owner, c) {
                 if seen.insert(tid) {
                     resolved_constructions.push(tid);
                 }
@@ -212,7 +154,7 @@ impl<'a> FunctionBinder<'a> {
             .filter_map(|init| {
                 let type_id = self
                     .resolver
-                    .resolve_type_ref(file_id, m, owner, &init.type_name)?;
+                    .resolve_type_ref(ctx, owner, &init.type_name)?;
                 Some(ResolvedFieldInit {
                     type_id,
                     field_name: init.field_name.clone(),
@@ -244,13 +186,18 @@ impl<'a> FunctionBinder<'a> {
         }
     }
 
-    pub(super) fn finalize_functions(&self, functions: &mut [IndexedFunc]) {
-        let returns = ReturnTypeIndex::build(functions);
+    pub(super) fn finalize_functions(
+        &self,
+        func_index: &FuncIndex<'_>,
+        functions: &mut [IndexedFunc],
+    ) {
+        let ret_types: Vec<Option<TypeId>> =
+            functions.iter().map(|f| f.resolved_return_type).collect();
         let free_funcs = FreeFuncTable::build(functions);
         let mut inferred_params: HashSet<(FuncId, usize)> = HashSet::new();
 
         for _ in 0..4 {
-            let mut changed = self.infer_local_bindings(functions, &returns);
+            let mut changed = self.infer_local_bindings(functions, func_index, &ret_types);
             let candidates = self.collect_helper_param_candidates(functions, &free_funcs);
             for ((target_id, param_idx), candidate) in candidates {
                 let target = &mut functions[target_id.0];
@@ -296,24 +243,28 @@ impl<'a> FunctionBinder<'a> {
     fn infer_local_bindings(
         &self,
         functions: &mut [IndexedFunc],
-        returns: &ReturnTypeIndex,
+        func_index: &FuncIndex<'_>,
+        ret_types: &[Option<TypeId>],
     ) -> bool {
         let mut changed = false;
+        let mut seen = HashSet::new();
         for func in functions.iter_mut() {
-            let is_test = func.decl.role.is_test_code();
             for binding in &func.decl.local_bindings {
-                if func.resolved_local_types.contains_key(&binding.name) {
+                if func.resolved_local_types.contains_key(&binding.name)
+                    || binding.init_callee.is_none()
+                {
                     continue;
                 }
-                let Some(callee) = binding.init_callee.as_ref() else {
-                    continue;
+                let owner_tid = match (binding.init_call_kind, binding.init_receiver.as_ref()) {
+                    (_, None) => None,
+                    (Some(CallKind::Scoped), Some(CallReceiver::Named(name))) => {
+                        self.resolver.resolve(self.func_ctx(func), name)
+                    }
+                    (_, Some(recv)) => self.resolve_receiver_for_func(func, recv),
                 };
-                let inferred = if let Some(recv) = binding.init_receiver.as_ref() {
-                    self.resolve_receiver_for_func(func, recv)
-                        .and_then(|owner_id| returns.lookup_method(owner_id, callee))
-                } else {
-                    returns.lookup_free(func.file_id, &func.module_path, callee, is_test)
-                };
+                let inferred = func_index
+                    .resolve_binding_init(func, owner_tid, binding, &mut seen)
+                    .and_then(|fid| ret_types[fid.0]);
                 if let Some(tid) = inferred {
                     func.resolved_local_types.insert(binding.name.clone(), tid);
                     changed = true;
@@ -374,7 +325,7 @@ impl<'a> FunctionBinder<'a> {
                             self.resolve_receiver_for_func(func, recv)
                         }
                         (CallKind::Scoped, Some(CallReceiver::Named(recv))) => {
-                            self.resolver.resolve(func.file_id, &func.module_path, recv)
+                            self.resolver.resolve(self.func_ctx(func), recv)
                         }
                         _ => None,
                     }
@@ -388,12 +339,8 @@ impl<'a> FunctionBinder<'a> {
                 .reserve(func.decl.field_accesses.len());
             for access in &func.decl.field_accesses {
                 let resolved = if let Some(ty_ref) = access.receiver_type.as_ref() {
-                    self.resolver.resolve_type_ref(
-                        func.file_id,
-                        &func.module_path,
-                        func.resolved_owner,
-                        ty_ref,
-                    )
+                    self.resolver
+                        .resolve_type_ref(self.func_ctx(func), func.resolved_owner, ty_ref)
                 } else if access.receiver_is_self {
                     func.resolved_owner
                 } else if access.receiver_param.is_empty() {
@@ -458,12 +405,16 @@ impl<'a> FunctionBinder<'a> {
             let is_test_file = file.is_test_file();
             for imp in &file.interface_impls {
                 let scope_mod = imp.module_path.as_ref().unwrap_or(&file.module_path);
-                let target_id =
-                    self.resolver
-                        .resolve_type_ref(file_id, scope_mod, None, &imp.target_type);
+                let in_test = is_test_file || imp.in_test_module;
+                let ctx = TypeLookupCtx {
+                    file_id,
+                    module_path: scope_mod,
+                    in_test,
+                };
+                let target_id = self.resolver.resolve_type_ref(ctx, None, &imp.target_type);
                 let interface_id = self
                     .resolver
-                    .resolve_type_ref(file_id, scope_mod, target_id, &imp.interface_name)
+                    .resolve_type_ref(ctx, target_id, &imp.interface_name)
                     .filter(|&iid| {
                         matches!(
                             types[iid.0].decl.kind,
@@ -474,7 +425,6 @@ impl<'a> FunctionBinder<'a> {
                     crate::ast::item::TypeRef::SelfType => String::from("Self"),
                     crate::ast::item::TypeRef::Named(name) => name.clone(),
                 };
-                let in_test = is_test_file || imp.in_test_module;
                 let keep = imp.role != InterfaceImplRole::Normal
                     || match target_id {
                         Some(tid) => seen_resolved.insert((interface_id, tid, in_test)),
@@ -524,11 +474,12 @@ impl<'a> FunctionBinder<'a> {
     fn resolve_receiver_for_func(&self, func: &IndexedFunc, recv: &CallReceiver) -> Option<TypeId> {
         match recv {
             CallReceiver::SelfInstance | CallReceiver::SelfType => func.resolved_owner,
+            CallReceiver::Module(_) => None,
             CallReceiver::Named(name) => func
                 .resolved_local_types
                 .get(name)
                 .copied()
-                .or_else(|| self.resolver.resolve(func.file_id, &func.module_path, name)),
+                .or_else(|| self.resolver.resolve(self.func_ctx(func), name)),
             CallReceiver::FieldPath { base, fields } => {
                 let mut current = self.resolve_receiver_for_func(func, base)?;
                 for field in fields {
@@ -546,13 +497,16 @@ pub(super) fn attach_type_bases(files: &[FileAst], types: &mut [IndexedType]) {
         types
             .iter()
             .map(|ty| {
+                let ctx = TypeLookupCtx {
+                    file_id: ty.file_id,
+                    module_path: &ty.module_path,
+                    in_test: ty.decl.in_test_module || files[ty.file_id.0].is_test_file(),
+                };
                 let mut seen = HashSet::new();
                 ty.decl
                     .base_types
                     .iter()
-                    .filter_map(|base| {
-                        resolver.resolve_type_ref(ty.file_id, &ty.module_path, Some(ty.id), base)
-                    })
+                    .filter_map(|base| resolver.resolve_type_ref(ctx, Some(ty.id), base))
                     .filter(|tid| *tid != ty.id && seen.insert(*tid))
                     .collect()
             })

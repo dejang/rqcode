@@ -81,7 +81,11 @@ impl SwiftTarget {
                 segments.push(stem.to_string());
             }
         }
-        WorkspaceFileMut::new(file).set_identity(role, ModulePath::new(segments));
+        let mut handle = WorkspaceFileMut::new(file);
+        handle.set_identity(role, ModulePath::new(segments));
+        handle.set_implicit_scope_root(
+            (!self.is_test).then(|| ModulePath::new(vec![self.name.clone()])),
+        );
     }
 }
 

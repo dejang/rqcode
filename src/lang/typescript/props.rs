@@ -42,12 +42,8 @@ impl PropShape {
                 "shorthand_property_identifier_pattern" => {
                     let name = child.text().into_owned();
                     let type_name = self.fields.get(&name).and_then(|f| f.ty.clone());
-                    out.local_bindings.push(LocalBinding {
-                        name,
-                        type_name,
-                        init_receiver: None,
-                        init_callee: None,
-                    });
+                    out.local_bindings
+                        .push(LocalBinding::typed(name, type_name));
                 }
                 "object_assignment_pattern" => {
                     if let Some(right) = child.field("right") {
@@ -58,12 +54,8 @@ impl PropShape {
                             "shorthand_property_identifier_pattern" | "identifier" => {
                                 let name = left.text().into_owned();
                                 let type_name = self.fields.get(&name).and_then(|f| f.ty.clone());
-                                out.local_bindings.push(LocalBinding {
-                                    name,
-                                    type_name,
-                                    init_receiver: None,
-                                    init_callee: None,
-                                });
+                                out.local_bindings
+                                    .push(LocalBinding::typed(name, type_name));
                             }
                             "object_pattern" => {
                                 self.extract_bindings(&left, whole_type, shapes, out);
@@ -92,12 +84,10 @@ impl PropShape {
                     }
                     match val.kind().as_ref() {
                         "identifier" => {
-                            out.local_bindings.push(LocalBinding {
-                                name: val.text().into_owned(),
-                                type_name: prop_field.and_then(|f| f.ty.clone()),
-                                init_receiver: None,
-                                init_callee: None,
-                            });
+                            out.local_bindings.push(LocalBinding::typed(
+                                val.text().into_owned(),
+                                prop_field.and_then(|f| f.ty.clone()),
+                            ));
                         }
                         "object_pattern" => {
                             let nested_shape = prop_field
@@ -119,12 +109,10 @@ impl PropShape {
                 }
                 "rest_pattern" => {
                     if let Some(ident) = child.children().find(|c| c.kind() == "identifier") {
-                        out.local_bindings.push(LocalBinding {
-                            name: ident.text().into_owned(),
-                            type_name: whole_type.cloned(),
-                            init_receiver: None,
-                            init_callee: None,
-                        });
+                        out.local_bindings.push(LocalBinding::typed(
+                            ident.text().into_owned(),
+                            whole_type.cloned(),
+                        ));
                     }
                 }
                 _ => {}

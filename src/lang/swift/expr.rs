@@ -1,5 +1,192 @@
 use super::{SwiftNode, syntax};
-use crate::ast::item::TypeRef;
+use crate::ast::item::{CallKind, CallReceiver, TypeRef};
+use crate::lang::common::ExprOrigin;
+use std::collections::HashSet;
+
+#[derive(Clone, Copy)]
+pub(super) struct SwiftBodyContext<'b> {
+    owner_methods: Option<&'b HashSet<String>>,
+    owner_properties: Option<&'b HashSet<String>>,
+    transparent_wrappers: &'b [String],
+    is_static_method: bool,
+    param_names: &'b [String],
+}
+
+impl<'b> SwiftBodyContext<'b> {
+    pub(super) const fn new(
+        owner_methods: Option<&'b HashSet<String>>,
+        owner_properties: Option<&'b HashSet<String>>,
+        transparent_wrappers: &'b [String],
+        is_static_method: bool,
+        param_names: &'b [String],
+    ) -> Self {
+        Self {
+            owner_methods,
+            owner_properties,
+            transparent_wrappers,
+            is_static_method,
+            param_names,
+        }
+    }
+
+    pub(super) const fn owner_methods(&self) -> Option<&'b HashSet<String>> {
+        self.owner_methods
+    }
+
+    pub(super) const fn owner_properties(&self) -> Option<&'b HashSet<String>> {
+        self.owner_properties
+    }
+
+    pub(super) const fn transparent_wrappers(&self) -> &'b [String] {
+        self.transparent_wrappers
+    }
+
+    pub(super) const fn is_static_method(&self) -> bool {
+        self.is_static_method
+    }
+
+    pub(super) const fn param_names(&self) -> &'b [String] {
+        self.param_names
+    }
+    pub(super) fn is_implicit_self_property(&self, shadowed: &HashSet<String>, name: &str) -> bool {
+        !self.is_static_method
+            && self.owner_properties.is_some_and(|p| p.contains(name))
+            && !shadowed.contains(name)
+    }
+
+    pub(super) fn implicit_self_call_receiver(
+        &self,
+        shadowed: &HashSet<String>,
+        name: &str,
+    ) -> Option<CallReceiver> {
+        let is_owner_method =
+            !shadowed.contains(name) && self.owner_methods.is_some_and(|m| m.contains(name));
+        if is_owner_method || self.is_implicit_self_property(shadowed, name) {
+            Some(if self.is_static_method {
+                CallReceiver::SelfType
+            } else {
+                CallReceiver::SelfInstance
+            })
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn named_call_receiver(
+        &self,
+        shadowed: &HashSet<String>,
+        name: String,
+    ) -> CallReceiver {
+        if self.is_implicit_self_property(shadowed, &name) {
+            CallReceiver::field_path(CallReceiver::SelfInstance, vec![name])
+        } else {
+            CallReceiver::Named(name)
+        }
+    }
+
+    pub(super) fn infer_expr_origin(
+        &self,
+        node: &SwiftNode<'_>,
+        shadowed: &HashSet<String>,
+    ) -> ExprOrigin {
+        if let Some(inner) = syntax::unwrap_parenthesized_tuple(node) {
+            return self.infer_expr_origin(&inner, shadowed);
+        }
+        match node.kind().as_ref() {
+            "postfix_expression" | "try_expression" | "await_expression" => unwrap_expr_child(node)
+                .map_or_else(ExprOrigin::default, |inner| {
+                    self.infer_expr_origin(&inner, shadowed)
+                }),
+            "as_expression" => node
+                .field("type")
+                .and_then(|t| syntax::extract_type_ref(&t, self.transparent_wrappers))
+                .map_or_else(
+                    || {
+                        node.field("expr").map_or_else(ExprOrigin::default, |e| {
+                            self.infer_expr_origin(&e, shadowed)
+                        })
+                    },
+                    |ty| ExprOrigin::of_type(Some(ty)),
+                ),
+            "constructor_expression" => ExprOrigin::of_type(
+                node.field("constructed_type")
+                    .and_then(|t| syntax::extract_nominal_type_ref(&t)),
+            ),
+            "call_expression" if !is_subscript_call(node) => self.infer_call_origin(node, shadowed),
+            _ => ExprOrigin::default(),
+        }
+    }
+
+    fn infer_call_origin(&self, node: &SwiftNode<'_>, shadowed: &HashSet<String>) -> ExprOrigin {
+        let Some(raw_callee) = node.children().find(SwiftNode::is_named) else {
+            return ExprOrigin::default();
+        };
+        let callee = unwrap_transparent_callee(&raw_callee);
+        let callee_kind = callee.kind();
+        if let Some(ty) = syntax::shorthand_collection_type(callee_kind.as_ref()) {
+            return ExprOrigin::of_type(Some(TypeRef::Named(String::from(ty))));
+        }
+        match callee_kind.as_ref() {
+            "simple_identifier" => {
+                let name = callee.text().into_owned();
+                if name == "Self" {
+                    ExprOrigin::of_type(Some(TypeRef::SelfType))
+                } else if syntax::is_uppercase_ident(&name) {
+                    ExprOrigin::of_type(Some(TypeRef::Named(name)))
+                } else if let Some(recv) = self.implicit_self_call_receiver(shadowed, &name) {
+                    ExprOrigin::of_call(Some(recv), name, CallKind::Method)
+                } else {
+                    ExprOrigin::of_call(None, name, CallKind::Free)
+                }
+            }
+            "navigation_expression" => {
+                let (Some(raw_target), Some(member)) = (
+                    callee.field("target"),
+                    syntax::extract_navigation_member(&callee),
+                ) else {
+                    return ExprOrigin::default();
+                };
+                let target = unwrap_transparent_callee(&raw_target);
+                match target.kind().as_ref() {
+                    "self_expression" => ExprOrigin::of_call(
+                        Some(CallReceiver::SelfInstance),
+                        member,
+                        CallKind::Method,
+                    ),
+                    "simple_identifier" => {
+                        let target_text = target.text();
+                        if target_text == "Self" {
+                            ExprOrigin::of_type(Some(TypeRef::SelfType))
+                        } else if syntax::is_uppercase_ident(target_text.as_ref()) {
+                            let ty = if syntax::is_uppercase_ident(&member) {
+                                format!("{target_text}::{member}")
+                            } else {
+                                target_text.into_owned()
+                            };
+                            ExprOrigin::of_type(Some(TypeRef::Named(ty)))
+                        } else {
+                            let recv = self.named_call_receiver(shadowed, target_text.into_owned());
+                            ExprOrigin::of_call(Some(recv), member, CallKind::Method)
+                        }
+                    }
+                    "navigation_expression" => extract_qualified_type_path(&target).map_or_else(
+                        ExprOrigin::default,
+                        |qualified| {
+                            let ty = if syntax::is_uppercase_ident(&member) {
+                                format!("{qualified}::{member}")
+                            } else {
+                                qualified
+                            };
+                            ExprOrigin::of_type(Some(TypeRef::Named(ty)))
+                        },
+                    ),
+                    _ => ExprOrigin::default(),
+                }
+            }
+            _ => ExprOrigin::default(),
+        }
+    }
+}
 
 pub(super) enum SwiftCondition<'a> {
     /// `let pat = rhs` / `var pat = rhs`, or shorthand `let x` when `rhs` is empty.
@@ -384,96 +571,5 @@ pub(super) fn extract_qualified_type_path(nav: &SwiftNode<'_>) -> Option<String>
             Some(format!("{prefix}::{member}"))
         }
         _ => None,
-    }
-}
-
-pub(super) fn infer_expr_origin(
-    node: &SwiftNode<'_>,
-    transparent_wrappers: &[String],
-) -> (Option<TypeRef>, Option<String>) {
-    if let Some(inner) = syntax::unwrap_parenthesized_tuple(node) {
-        return infer_expr_origin(&inner, transparent_wrappers);
-    }
-    match node.kind().as_ref() {
-        "postfix_expression" | "try_expression" | "await_expression" => unwrap_expr_child(node)
-            .map_or((None, None), |inner| {
-                infer_expr_origin(&inner, transparent_wrappers)
-            }),
-        "as_expression" => node
-            .field("type")
-            .and_then(|t| syntax::extract_type_ref(&t, transparent_wrappers))
-            .map_or_else(
-                || {
-                    node.field("expr").map_or((None, None), |e| {
-                        infer_expr_origin(&e, transparent_wrappers)
-                    })
-                },
-                |ty| (Some(ty), None),
-            ),
-        "constructor_expression" => (
-            node.field("constructed_type")
-                .and_then(|t| syntax::extract_nominal_type_ref(&t)),
-            None,
-        ),
-        "call_expression" if !is_subscript_call(node) => {
-            let Some(raw_callee) = node.children().find(SwiftNode::is_named) else {
-                return (None, None);
-            };
-            let callee = unwrap_transparent_callee(&raw_callee);
-            let callee_kind = callee.kind();
-            if let Some(ty) = syntax::shorthand_collection_type(callee_kind.as_ref()) {
-                return (Some(TypeRef::Named(String::from(ty))), None);
-            }
-            match callee_kind.as_ref() {
-                "simple_identifier" => {
-                    let name = callee.text().into_owned();
-                    if name == "Self" {
-                        (Some(TypeRef::SelfType), None)
-                    } else if syntax::is_uppercase_ident(&name) {
-                        (Some(TypeRef::Named(name)), None)
-                    } else {
-                        (None, Some(name))
-                    }
-                }
-                "navigation_expression" => {
-                    let Some(target) = callee.field("target") else {
-                        return (None, None);
-                    };
-                    let Some(member) = syntax::extract_navigation_member(&callee) else {
-                        return (None, None);
-                    };
-                    if target.kind() == "self_expression" {
-                        return (None, Some(member));
-                    }
-                    if target.kind() == "simple_identifier" {
-                        let target_text = target.text();
-                        if target_text == "Self" {
-                            return (Some(TypeRef::SelfType), None);
-                        }
-                        if syntax::is_uppercase_ident(target_text.as_ref()) {
-                            let ty = if syntax::is_uppercase_ident(&member) {
-                                format!("{target_text}::{member}")
-                            } else {
-                                target_text.into_owned()
-                            };
-                            return (Some(TypeRef::Named(ty)), None);
-                        }
-                    }
-                    if target.kind() == "navigation_expression"
-                        && let Some(qualified) = extract_qualified_type_path(&target)
-                    {
-                        let ty = if syntax::is_uppercase_ident(&member) {
-                            format!("{qualified}::{member}")
-                        } else {
-                            qualified
-                        };
-                        return (Some(TypeRef::Named(ty)), None);
-                    }
-                    (None, None)
-                }
-                _ => (None, None),
-            }
-        }
-        _ => (None, None),
     }
 }

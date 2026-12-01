@@ -1,6 +1,7 @@
 #[path = "../support/mod.rs"]
 mod support;
 
+mod real_world_regressions;
 mod rust_and_swift_manifests;
 mod strict_symbol_resolution;
 mod ts_packages;

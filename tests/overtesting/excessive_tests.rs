@@ -176,7 +176,8 @@ fn excessive_tests_respects_thresholds_toggles_and_severity() {
 }
 
 #[test]
-fn excessive_tests_isolates_same_named_targets_across_modules() {
+fn excessive_tests_isolates_same_named_targets_across_modules()
+-> Result<(), Box<dyn std::error::Error>> {
     let analyzer = Analyzer::default();
     let cfg = overtesting_config("");
 
@@ -217,12 +218,29 @@ pub fn compute(x: i64) -> i64 { if x > 0 { x * 3 } else { 0 } }
     assert_eq!(split_diags[0].span().file(), Path::new("src/alpha.rs"));
     assert_eq!(split_diags[0].related().len(), 9);
 
-    // Asymmetric qualified calls from a single test file targeting alpha::compute (9) and
-    // beta::compute (5): proves scoped calls resolve AND do not merge (must flag ONLY
+    // Asymmetric qualified calls from an integration test targeting demo::alpha::compute (9) and
+    // demo::beta::compute (5): proves scoped calls resolve AND do not merge (must flag ONLY
     // src/alpha.rs with 9 related spans, never 14 and never 0).
-    let qual_alpha = "pub fn compute(x: i64) -> i64 { if x > 0 { x + 1 } else { 0 } }\n";
-    let qual_beta = "pub fn compute(x: i64) -> i64 { if x > 0 { x * 3 } else { 0 } }\n";
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    std::fs::create_dir_all(root.join("src"))?;
+    std::fs::create_dir_all(root.join("tests"))?;
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )?;
+    std::fs::write(root.join("src/lib.rs"), "pub mod alpha;\npub mod beta;\n")?;
+    std::fs::write(
+        root.join("src/alpha.rs"),
+        "pub fn compute(x: i64) -> i64 { if x > 0 { x + 1 } else { 0 } }\n",
+    )?;
+    std::fs::write(
+        root.join("src/beta.rs"),
+        "pub fn compute(x: i64) -> i64 { if x > 0 { x * 3 } else { 0 } }\n",
+    )?;
     let qual_tests = "\
+use demo::alpha;
+use demo::beta;
 #[test] fn a1() { assert_eq!(alpha::compute(-1), 0); }
 #[test] fn a2() { assert_eq!(alpha::compute(0), 0); }
 #[test] fn a3() { assert_eq!(alpha::compute(1), 2); }
@@ -238,16 +256,14 @@ pub fn compute(x: i64) -> i64 { if x > 0 { x * 3 } else { 0 } }
 #[test] fn b4() { assert_eq!(beta::compute(2), 6); }
 #[test] fn b5() { assert_eq!(beta::compute(3), 9); }
 ";
-    let qual_diags = overtesting_diagnostics(
-        &analyzer,
-        &[
-            ("src/alpha.rs", qual_alpha),
-            ("src/beta.rs", qual_beta),
-            ("tests/qual.rs", qual_tests),
-        ],
-        &cfg,
-        "excessive-tests-for-target",
-    );
+    std::fs::write(root.join("tests/qual.rs"), qual_tests)?;
+    let report = analyzer.check_path(root, &cfg)?;
+    let qual_diags: Vec<_> = report
+        .diagnostics()
+        .iter()
+        .filter(|d| d.rule_id() == "excessive-tests-for-target")
+        .cloned()
+        .collect();
     assert_eq!(
         flagged_symbols(&qual_diags, Severity::Warning, true),
         expected_set(&["compute"]),
@@ -263,4 +279,5 @@ pub fn compute(x: i64) -> i64 { if x > 0 { x * 3 } else { 0 } }
         "all qualified related spans must point to tests/qual.rs: {:?}",
         qual_diags[0]
     );
+    Ok(())
 }

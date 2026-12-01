@@ -132,6 +132,39 @@ impl RustConventions {
             self.binary_entrypoint_files,
         )
     }
+
+    pub(super) fn module_path(&self, relative_path: &Path) -> ModulePath {
+        let components: Vec<String> = relative_path
+            .components()
+            .filter_map(|c| c.as_os_str().to_str().map(String::from))
+            .collect();
+
+        if components.is_empty() {
+            return ModulePath::new(vec!["crate".to_string()]);
+        }
+
+        let mut segments = Vec::new();
+        let start_idx = if components[0] == self.source_root {
+            segments.push("crate".to_string());
+            1
+        } else {
+            0
+        };
+
+        if let Some((last, dirs)) = components[start_idx..].split_last() {
+            segments.extend(dirs.iter().cloned());
+            let stem = self.strip_extension(last);
+            if !self.is_transparent_stem(stem) {
+                segments.push(stem.to_string());
+            }
+        }
+
+        if segments.is_empty() {
+            segments.push("crate".to_string());
+        }
+
+        ModulePath::new(segments)
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -161,36 +194,7 @@ impl LanguageFrontend for RustFrontend {
     }
 
     fn module_path(&self, _root: &Path, relative_path: &Path) -> ModulePath {
-        let components: Vec<String> = relative_path
-            .components()
-            .filter_map(|c| c.as_os_str().to_str().map(String::from))
-            .collect();
-
-        if components.is_empty() {
-            return ModulePath::new(vec!["crate".to_string()]);
-        }
-
-        let mut segments = Vec::new();
-        let start_idx = if components[0] == self.conventions.source_root {
-            segments.push("crate".to_string());
-            1
-        } else {
-            0
-        };
-
-        if let Some((last, dirs)) = components[start_idx..].split_last() {
-            segments.extend(dirs.iter().cloned());
-            let stem = self.conventions.strip_extension(last);
-            if !self.conventions.is_transparent_stem(stem) {
-                segments.push(stem.to_string());
-            }
-        }
-
-        if segments.is_empty() {
-            segments.push("crate".to_string());
-        }
-
-        ModulePath::new(segments)
+        self.conventions.module_path(relative_path)
     }
 
     fn file_role(&self, relative_path: &Path) -> FileRole {
@@ -203,7 +207,7 @@ impl LanguageFrontend for RustFrontend {
         module_path: ModulePath,
         role: FileRole,
     ) -> FileAst {
-        RustExtractor::new(tree, module_path).extract_file(role)
+        RustExtractor::new(tree, module_path, &self.conventions).extract_file(role)
     }
 
     fn resolve_workspace(&self, manifest_root: Option<&Path>, files: &mut [FileAst]) {

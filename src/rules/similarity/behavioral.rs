@@ -205,13 +205,18 @@ impl ReachableTargets {
                         }
                     }
                 } else if !call.is_assertion {
-                    if call.kind == CallKind::Scoped
-                        && let Some(CallReceiver::Named(ns)) = call.receiver.as_ref()
-                    {
-                        out.unresolved_callees
-                            .insert(format!("{ns}::{}", call.callee));
-                    } else {
-                        out.unresolved_callees.insert(call.callee.clone());
+                    match (call.kind, call.receiver.as_ref()) {
+                        (CallKind::Scoped, Some(CallReceiver::Named(ns))) => {
+                            out.unresolved_callees
+                                .insert(format!("{ns}::{}", call.callee));
+                        }
+                        (CallKind::Scoped, Some(CallReceiver::Module(m))) => {
+                            out.unresolved_callees
+                                .insert(format!("{m}::{}", call.callee));
+                        }
+                        _ => {
+                            out.unresolved_callees.insert(call.callee.clone());
+                        }
                     }
                 }
             }

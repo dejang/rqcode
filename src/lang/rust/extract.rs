@@ -1,7 +1,7 @@
-use super::TsNode;
 use super::body::BodyWalker;
 use super::imports::RustImportExtractor;
 use super::syntax;
+use super::{RustConventions, TsNode};
 use crate::ast::item::{
     ConditionalGuard, ExportBinding, ExportDecl, FieldDecl, FunctionDecl, FunctionRole, ImportDecl,
     InterfaceImpl, ModuleDecl, ParamAccess, SubclassPolicy, TypeDecl, TypeKind, TypeRef,
@@ -13,10 +13,11 @@ use std::collections::HashSet;
 
 pub(super) struct RustExtractor<'a> {
     tree: &'a SyntaxTree,
+    conventions: &'a RustConventions,
     module_path: ModulePath,
     module_decls: Vec<ModuleDecl>,
-    declared_modules: HashSet<String>,
     external_modules: HashSet<String>,
+    inline_mods: Vec<String>,
     imports: Vec<ImportDecl>,
     exports: Vec<ExportDecl>,
     types: Vec<TypeDecl>,
@@ -26,13 +27,18 @@ pub(super) struct RustExtractor<'a> {
 }
 
 impl<'a> RustExtractor<'a> {
-    pub(super) fn new(tree: &'a SyntaxTree, module_path: ModulePath) -> Self {
+    pub(super) fn new(
+        tree: &'a SyntaxTree,
+        module_path: ModulePath,
+        conventions: &'a RustConventions,
+    ) -> Self {
         Self {
             tree,
+            conventions,
             module_path,
             module_decls: Vec::new(),
-            declared_modules: HashSet::new(),
             external_modules: HashSet::new(),
+            inline_mods: Vec::new(),
             imports: Vec::new(),
             exports: Vec::new(),
             types: Vec::new(),
@@ -44,8 +50,8 @@ impl<'a> RustExtractor<'a> {
 
     pub(super) fn extract_file(mut self, role: FileRole) -> FileAst {
         let root = self.tree.root();
-        let (module_decls, external_mods) = syntax::collect_top_level_mods(self.tree, &root);
-        self.declared_modules = module_decls.iter().map(|m| m.name.clone()).collect();
+        let (module_decls, external_mods) =
+            syntax::collect_top_level_mods(self.tree, &root, self.conventions);
         self.external_modules = external_mods;
         self.module_decls = module_decls;
         self.walk_item_list(&root, false);
@@ -56,6 +62,7 @@ impl<'a> RustExtractor<'a> {
             path: self.tree.path().to_path_buf(),
             relative_path: self.tree.relative_path().to_path_buf(),
             module_path: self.module_path,
+            implicit_scope_root: None,
             language: self.tree.semantic_language_id(),
             member_separator: self.tree.language().member_separator(),
             role,
@@ -131,7 +138,9 @@ impl<'a> RustExtractor<'a> {
                         .unwrap_or_default();
                     let child_is_test = item_in_test || mod_name == "tests";
                     if let Some(body) = child.field("body") {
+                        self.inline_mods.push(mod_name);
                         self.walk_item_list(&body, child_is_test);
+                        self.inline_mods.pop();
                     }
                 }
                 _ => {}
@@ -178,6 +187,7 @@ impl<'a> RustExtractor<'a> {
     }
 
     fn extract_named_fields(&self, body: &TsNode<'a>, fields: &mut Vec<FieldDecl>) {
+        let scope = self.module_scope();
         for child in body.children() {
             if child.kind() != "field_declaration" {
                 continue;
@@ -185,11 +195,13 @@ impl<'a> RustExtractor<'a> {
             let Some(field_name) = child.field("name").map(|n| n.text().into_owned()) else {
                 continue;
             };
-            let (field_type, field_access) = child
-                .field("type")
-                .map_or((None, ParamAccess::Unknown), |t| {
-                    syntax::extract_base_type(&t)
-                });
+            let (field_type, field_access) =
+                child
+                    .field("type")
+                    .map_or((None, ParamAccess::Unknown), |t| {
+                        let (ty, access) = syntax::extract_base_type(&t);
+                        (ty.map(|tr| scope.normalize_type_ref(tr)), access)
+                    });
             fields.push(FieldDecl {
                 name: field_name,
                 type_name: field_type,
@@ -203,6 +215,7 @@ impl<'a> RustExtractor<'a> {
     }
 
     fn extract_tuple_fields(&self, body: &TsNode<'a>, fields: &mut Vec<FieldDecl>) {
+        let scope = self.module_scope();
         let mut pending_vis = Visibility::Private;
         let mut idx = 0usize;
         for child in body.children() {
@@ -215,7 +228,8 @@ impl<'a> RustExtractor<'a> {
                     }
                 }
                 _ => {
-                    let (field_type, field_access) = syntax::extract_base_type(&child);
+                    let (raw_type, field_access) = syntax::extract_base_type(&child);
+                    let field_type = raw_type.map(|tr| scope.normalize_type_ref(tr));
                     fields.push(FieldDecl {
                         name: idx.to_string(),
                         type_name: field_type,
@@ -272,7 +286,13 @@ impl<'a> RustExtractor<'a> {
             has_implicit_field_readers: false,
             is_immutable_record: false,
             subclass_policy: SubclassPolicy::Closed,
-            base_types: syntax::extract_trait_supertraits(node),
+            base_types: {
+                let scope = self.module_scope();
+                syntax::extract_trait_supertraits(node)
+                    .into_iter()
+                    .map(|tr| scope.normalize_type_ref(tr))
+                    .collect()
+            },
             fields: Vec::new(),
             annotations: syntax::extract_derives(attrs),
             span: self.tree.node_span(node),
@@ -298,11 +318,13 @@ impl<'a> RustExtractor<'a> {
 
     fn module_scope(&self) -> syntax::RustModuleScope<'_> {
         syntax::RustModuleScope::new(
-            self.tree.path(),
+            self.tree.relative_path(),
+            self.conventions,
             &self.module_path,
-            &self.declared_modules,
+            &self.module_decls,
             &self.external_modules,
         )
+        .with_inline_mods(&self.inline_mods)
     }
 
     fn extract_impl(&mut self, node: &TsNode<'a>, in_test_module: bool) {
@@ -310,18 +332,19 @@ impl<'a> RustExtractor<'a> {
         let interface_name = node
             .field("trait")
             .and_then(|t| syntax::extract_base_type(&t).0)
-            .map(|tr| scope.normalize_type_ref(tr, in_test_module));
+            .map(|tr| scope.normalize_type_ref(tr));
         let is_interface_impl = node.field("trait").is_some();
         let owner_type = node
             .field("type")
-            .and_then(|t| match syntax::extract_base_type(&t).0 {
-                Some(TypeRef::Named(name)) => Some(name),
-                _ => None,
+            .and_then(|t| syntax::extract_base_type(&t).0)
+            .and_then(|tr| match scope.normalize_type_ref(tr) {
+                TypeRef::Named(name) => Some(name),
+                TypeRef::SelfType => None,
             });
         let impl_target = node
             .field("type")
             .and_then(|t| syntax::extract_impl_target_type(&t))
-            .map(|tr| scope.normalize_type_ref(tr, in_test_module));
+            .map(|tr| scope.normalize_type_ref(tr));
 
         if let (Some(iface), Some(target_type)) = (&interface_name, impl_target) {
             self.interface_impls.push(InterfaceImpl {
@@ -403,12 +426,19 @@ impl<'a> RustExtractor<'a> {
             FunctionRole::Production
         };
 
-        let (self_receiver, params) = syntax::extract_function_params(node);
+        let scope = self.module_scope();
+        let (self_receiver, mut params) = syntax::extract_function_params(node);
+        for param in &mut params {
+            if let Some(tr) = param.type_name.take() {
+                param.type_name = Some(scope.normalize_type_ref(tr));
+            }
+        }
         let return_type = node
             .field("return_type")
-            .and_then(|t| syntax::extract_base_type(&t).0);
+            .and_then(|t| syntax::extract_base_type(&t).0)
+            .map(|tr| scope.normalize_type_ref(tr));
 
-        let body = BodyWalker::new(self.tree).extract(node.field("body"), attrs);
+        let body = BodyWalker::new(self.tree, scope).extract(node.field("body"), attrs);
         Some(body.into_function_decl(
             FunctionHeader {
                 name,

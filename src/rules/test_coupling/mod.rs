@@ -14,16 +14,18 @@ use self::private_access::TestUsageCollector;
 use self::reachability::ReachabilityChecker;
 use self::representation::check_repr_assertions;
 use self::surface::SurfaceChecker;
-use crate::ast::ModulePath;
 use crate::ast::codebase::{Codebase, FileId, FuncId, IndexedFunc, IndexedType, TypeId};
 use crate::ast::item::{
     CallKind, CallReceiver, ExportOrigin, FieldDecl, ImportDecl, ImportKind, ImportOrigin,
     ImportTargetScope, Visibility,
 };
+use crate::ast::{LanguageId, ModulePath};
 use crate::config::{Config, TestCouplingConfig};
 use crate::diagnostic::{Diagnostic, Span};
 use crate::rules::Rule;
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 
 /// Diagnostic IDs emitted by [`TestCouplingRule`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -95,24 +97,41 @@ pub(super) struct VisibleFieldMeta<'a> {
     pub(super) span: &'a Span,
 }
 
+type LangModMap<'a, V> = HashMap<LanguageId, HashMap<&'a ModulePath, V>>;
+
+fn nested_slice<'m, K1, K2, Q2, V>(
+    map: &'m HashMap<K1, HashMap<K2, Vec<V>>>,
+    k1: &K1,
+    k2: &Q2,
+) -> &'m [V]
+where
+    K1: Eq + Hash,
+    K2: Eq + Hash + Borrow<Q2>,
+    Q2: Eq + Hash + ?Sized,
+{
+    map.get(k1)
+        .and_then(|inner| inner.get(k2))
+        .map_or(&[], Vec::as_slice)
+}
+
 pub(super) struct TestCouplingIndex<'a> {
     codebase: &'a Codebase,
     max_reexport_depth: usize,
-    prod_files_by_mod: HashMap<&'a ModulePath, Vec<FileId>>,
-    prod_subtrees: HashSet<&'a ModulePath>,
-    subtree_exporting_mods: HashMap<&'a ModulePath, Vec<&'a ModulePath>>,
+    prod_files_by_mod: LangModMap<'a, Vec<FileId>>,
+    prod_known_modules: HashSet<(LanguageId, &'a ModulePath)>,
+    prod_subtrees: HashSet<(LanguageId, &'a ModulePath)>,
+    subtree_exporting_mods: LangModMap<'a, Vec<&'a ModulePath>>,
     explicit_imports_by_file_local: HashMap<FileId, HashMap<&'a str, Vec<&'a ImportDecl>>>,
     wildcard_imports_by_file: HashMap<FileId, Vec<&'a ImportDecl>>,
-    has_inline_test_imports_by_file: HashSet<FileId>,
-    prod_types_by_mod_name: HashMap<(&'a ModulePath, &'a str), TypeId>,
-    prod_default_type_by_mod: HashMap<&'a ModulePath, TypeId>,
-    prod_default_func_by_mod: HashMap<&'a ModulePath, FuncId>,
-    prod_free_by_mod_name: HashMap<&'a ModulePath, HashMap<&'a str, Vec<FuncId>>>,
-    prod_free_by_name: HashMap<&'a str, Vec<FuncId>>,
+    prod_types_by_mod_name: HashMap<(LanguageId, &'a ModulePath, &'a str), TypeId>,
+    prod_default_type_by_mod: HashMap<(LanguageId, &'a ModulePath), TypeId>,
+    prod_default_func_by_mod: HashMap<(LanguageId, &'a ModulePath), FuncId>,
+    prod_free_by_mod_name: LangModMap<'a, HashMap<&'a str, Vec<FuncId>>>,
+    prod_free_by_name: HashMap<LanguageId, HashMap<&'a str, Vec<FuncId>>>,
     prod_methods_by_owner_name: HashMap<(TypeId, &'a str), Vec<FuncId>>,
     prod_interface_methods_by_owner_name: HashMap<(TypeId, &'a str), Vec<FuncId>>,
     prod_interface_methods_by_iface_name: HashMap<(TypeId, &'a str), Vec<FuncId>>,
-    prod_methods_by_name: HashMap<&'a str, Vec<FuncId>>,
+    prod_methods_by_name: HashMap<LanguageId, HashMap<&'a str, Vec<FuncId>>>,
     test_free_by_file_name: HashSet<(FileId, &'a str)>,
     prod_fields: HashMap<(TypeId, &'a str), &'a FieldDecl>,
     private_fields: HashMap<(TypeId, &'a str), &'a Span>,
@@ -125,11 +144,11 @@ impl<'a> TestCouplingIndex<'a> {
             codebase,
             max_reexport_depth,
             prod_files_by_mod: HashMap::new(),
+            prod_known_modules: HashSet::new(),
             prod_subtrees: HashSet::new(),
             subtree_exporting_mods: HashMap::new(),
             explicit_imports_by_file_local: HashMap::new(),
             wildcard_imports_by_file: HashMap::new(),
-            has_inline_test_imports_by_file: HashSet::new(),
             prod_types_by_mod_name: HashMap::new(),
             prod_default_type_by_mod: HashMap::new(),
             prod_default_func_by_mod: HashMap::new(),
@@ -144,44 +163,35 @@ impl<'a> TestCouplingIndex<'a> {
             private_fields: HashMap::new(),
             visible_fields: HashMap::new(),
         };
-        let mut tree_prefixes: HashSet<&'a ModulePath> = HashSet::new();
-        let mut prod_mods_with_exports: HashSet<&'a ModulePath> = HashSet::new();
+        let mut tree_prefixes: HashMap<LanguageId, HashSet<&'a ModulePath>> = HashMap::new();
+        let mut prod_mods_with_exports: HashSet<(LanguageId, &'a ModulePath)> = HashSet::new();
+        let wild = &mut index.wildcard_imports_by_file;
+        let expl = &mut index.explicit_imports_by_file_local;
         for (idx, file) in codebase.files().iter().enumerate() {
-            let file_id = FileId(idx);
+            let (file_id, lang) = (FileId(idx), file.language);
             if !file.is_test_file() {
-                index
-                    .prod_files_by_mod
-                    .entry(&file.module_path)
-                    .or_default()
-                    .push(file_id);
+                index.prod_known_modules.insert((lang, &file.module_path));
+                let by_mod = index.prod_files_by_mod.entry(lang).or_default();
+                by_mod.entry(&file.module_path).or_default().push(file_id);
                 if !file.exports.is_empty() {
-                    prod_mods_with_exports.insert(&file.module_path);
+                    prod_mods_with_exports.insert((lang, &file.module_path));
                 }
             }
+            if let Some(ref root) = file.implicit_scope_root {
+                tree_prefixes.entry(lang).or_default().insert(root);
+            }
             for imp in &file.imports {
-                if !file.is_test_file() && imp.in_test_module {
-                    index.has_inline_test_imports_by_file.insert(file_id);
-                }
                 if imp.origin == ImportOrigin::Project
                     && imp.target_scope == ImportTargetScope::ModuleTree
                     && let Some(ref target) = imp.resolved_module
                 {
-                    tree_prefixes.insert(target);
+                    tree_prefixes.entry(lang).or_default().insert(target);
                 }
-                if matches!(imp.kind, ImportKind::Default | ImportKind::Named) {
-                    index
-                        .explicit_imports_by_file_local
-                        .entry(file_id)
-                        .or_default()
-                        .entry(imp.local_name())
-                        .or_default()
-                        .push(imp);
-                } else if imp.kind == ImportKind::Wildcard {
-                    index
-                        .wildcard_imports_by_file
-                        .entry(file_id)
-                        .or_default()
-                        .push(imp);
+                if imp.kind == ImportKind::Wildcard {
+                    wild.entry(file_id).or_default().push(imp);
+                } else {
+                    let by_name = expl.entry(file_id).or_default();
+                    by_name.entry(imp.local_name()).or_default().push(imp);
                 }
             }
             for exp in &file.exports {
@@ -189,27 +199,27 @@ impl<'a> TestCouplingIndex<'a> {
                     && exp.target_scope == ImportTargetScope::ModuleTree
                     && let Some(ref target) = exp.source_module
                 {
-                    tree_prefixes.insert(target);
+                    tree_prefixes.entry(lang).or_default().insert(target);
                 }
             }
         }
-        if !tree_prefixes.is_empty() {
-            for &mod_path in index.prod_files_by_mod.keys() {
-                let has_exports = prod_mods_with_exports.contains(mod_path);
-                for &prefix in &tree_prefixes {
+        for (lang, prefixes) in &tree_prefixes {
+            let Some(mods) = index.prod_files_by_mod.get(lang) else {
+                continue;
+            };
+            let sub_exp = index.subtree_exporting_mods.entry(*lang).or_default();
+            for &mod_path in mods.keys() {
+                let has_exports = prod_mods_with_exports.contains(&(*lang, mod_path));
+                for &prefix in prefixes {
                     if mod_path.is_same_or_child_of(prefix) {
-                        index.prod_subtrees.insert(prefix);
+                        index.prod_subtrees.insert((*lang, prefix));
                         if has_exports {
-                            index
-                                .subtree_exporting_mods
-                                .entry(prefix)
-                                .or_default()
-                                .push(mod_path);
+                            sub_exp.entry(prefix).or_default().push(mod_path);
                         }
                     }
                 }
             }
-            for mods in index.subtree_exporting_mods.values_mut() {
+            for mods in sub_exp.values_mut() {
                 mods.sort_unstable();
             }
         }
@@ -231,10 +241,7 @@ impl<'a> TestCouplingIndex<'a> {
         file_id: FileId,
         local_name: &str,
     ) -> &[&'a ImportDecl] {
-        self.explicit_imports_by_file_local
-            .get(&file_id)
-            .and_then(|by_name| by_name.get(local_name))
-            .map_or(&[], Vec::as_slice)
+        nested_slice(&self.explicit_imports_by_file_local, &file_id, local_name)
     }
 
     pub(super) fn wildcard_imports_for(&self, file_id: FileId) -> &[&'a ImportDecl] {
@@ -243,40 +250,51 @@ impl<'a> TestCouplingIndex<'a> {
             .map_or(&[], Vec::as_slice)
     }
 
-    pub(super) fn has_prod_subtree(&self, prefix: &ModulePath) -> bool {
-        self.prod_subtrees.contains(prefix)
+    pub(super) fn has_prod_subtree(&self, lang: LanguageId, prefix: &ModulePath) -> bool {
+        self.prod_subtrees.contains(&(lang, prefix))
     }
 
-    pub(super) fn subtree_exporting_mods(&self, prefix: &ModulePath) -> &[&'a ModulePath] {
-        self.subtree_exporting_mods
-            .get(prefix)
-            .map_or(&[], Vec::as_slice)
+    pub(super) fn subtree_exporting_mods(
+        &self,
+        lang: LanguageId,
+        prefix: &ModulePath,
+    ) -> &[&'a ModulePath] {
+        nested_slice(&self.subtree_exporting_mods, &lang, prefix)
     }
 
-    pub(super) fn file_has_inline_test_imports(&self, file_id: FileId) -> bool {
-        self.has_inline_test_imports_by_file.contains(&file_id)
+    pub(super) fn has_prod_module(&self, lang: LanguageId, module: &ModulePath) -> bool {
+        self.prod_known_modules.contains(&(lang, module))
     }
 
-    pub(super) fn has_prod_module(&self, module: &ModulePath) -> bool {
-        self.prod_files_by_mod.contains_key(module)
+    pub(super) fn prod_files_in_mod(&self, lang: LanguageId, module: &ModulePath) -> &[FileId] {
+        nested_slice(&self.prod_files_by_mod, &lang, module)
     }
 
-    pub(super) fn prod_files_in_mod(&self, module: &ModulePath) -> &[FileId] {
-        self.prod_files_by_mod
-            .get(module)
-            .map_or(&[], Vec::as_slice)
+    pub(super) fn prod_type_in_mod(
+        &self,
+        lang: LanguageId,
+        module: &ModulePath,
+        name: &str,
+    ) -> Option<TypeId> {
+        self.prod_types_by_mod_name
+            .get(&(lang, module, name))
+            .copied()
     }
 
-    pub(super) fn prod_type_in_mod(&self, module: &'a ModulePath, name: &'a str) -> Option<TypeId> {
-        self.prod_types_by_mod_name.get(&(module, name)).copied()
+    pub(super) fn prod_default_type_in_mod(
+        &self,
+        lang: LanguageId,
+        module: &ModulePath,
+    ) -> Option<TypeId> {
+        self.prod_default_type_by_mod.get(&(lang, module)).copied()
     }
 
-    pub(super) fn prod_default_type_in_mod(&self, module: &'a ModulePath) -> Option<TypeId> {
-        self.prod_default_type_by_mod.get(module).copied()
-    }
-
-    pub(super) fn prod_default_func_in_mod(&self, module: &ModulePath) -> Option<FuncId> {
-        self.prod_default_func_by_mod.get(module).copied()
+    pub(super) fn prod_default_func_in_mod(
+        &self,
+        lang: LanguageId,
+        module: &ModulePath,
+    ) -> Option<FuncId> {
+        self.prod_default_func_by_mod.get(&(lang, module)).copied()
     }
 
     pub(super) fn has_declared_field(&self, type_id: TypeId, field_name: &str) -> bool {
@@ -299,15 +317,21 @@ impl<'a> TestCouplingIndex<'a> {
         self.visible_fields.get(&(type_id, field_name)).copied()
     }
 
-    pub(super) fn prod_free_in_mod(&self, module: &ModulePath, name: &str) -> &[FuncId] {
+    pub(super) fn prod_free_in_mod(
+        &self,
+        lang: LanguageId,
+        module: &ModulePath,
+        name: &str,
+    ) -> &[FuncId] {
         self.prod_free_by_mod_name
-            .get(module)
+            .get(&lang)
+            .and_then(|by_mod| by_mod.get(module))
             .and_then(|by_name| by_name.get(name))
             .map_or(&[], Vec::as_slice)
     }
 
-    pub(super) fn prod_free_named(&self, name: &str) -> &[FuncId] {
-        self.prod_free_by_name.get(name).map_or(&[], Vec::as_slice)
+    pub(super) fn prod_free_named(&self, lang: LanguageId, name: &str) -> &[FuncId] {
+        nested_slice(&self.prod_free_by_name, &lang, name)
     }
 
     pub(super) fn prod_methods_on_owner(&self, owner: TypeId, name: &'a str) -> &[FuncId] {
@@ -328,10 +352,8 @@ impl<'a> TestCouplingIndex<'a> {
             .map_or(&[], Vec::as_slice)
     }
 
-    pub(super) fn prod_methods_named(&self, name: &str) -> &[FuncId] {
-        self.prod_methods_by_name
-            .get(name)
-            .map_or(&[], Vec::as_slice)
+    pub(super) fn prod_methods_named(&self, lang: LanguageId, name: &str) -> &[FuncId] {
+        nested_slice(&self.prod_methods_by_name, &lang, name)
     }
 
     pub(super) fn is_test_func(&self, func: &IndexedFunc) -> bool {
@@ -363,10 +385,13 @@ impl<'a> TestCouplingIndex<'a> {
             if self.is_test_type(ty) {
                 continue;
             }
+            let lang = self.codebase.file(ty.file_id).language;
+            self.prod_known_modules.insert((lang, &ty.module_path));
             self.prod_types_by_mod_name
-                .insert((&ty.module_path, ty.decl.name.as_str()), ty.id);
+                .insert((lang, &ty.module_path, ty.decl.name.as_str()), ty.id);
             if ty.decl.export_binding.is_default() {
-                self.prod_default_type_by_mod.insert(&ty.module_path, ty.id);
+                self.prod_default_type_by_mod
+                    .insert((lang, &ty.module_path), ty.id);
             }
             for field in &ty.decl.fields {
                 self.prod_fields.insert((ty.id, field.name.as_str()), field);
@@ -392,21 +417,27 @@ impl<'a> TestCouplingIndex<'a> {
                 }
                 continue;
             }
+            let lang = self.codebase.file(func.file_id).language;
+            self.prod_known_modules.insert((lang, &func.module_path));
 
             if func.decl.is_free_function() {
                 self.prod_free_by_mod_name
+                    .entry(lang)
+                    .or_default()
                     .entry(&func.module_path)
                     .or_default()
                     .entry(func.decl.name.as_str())
                     .or_default()
                     .push(func.id);
                 self.prod_free_by_name
+                    .entry(lang)
+                    .or_default()
                     .entry(func.decl.name.as_str())
                     .or_default()
                     .push(func.id);
                 if func.decl.export_binding.is_default() {
                     self.prod_default_func_by_mod
-                        .insert(&func.module_path, func.id);
+                        .insert((lang, &func.module_path), func.id);
                 }
             } else if func.decl.is_inherent_method() {
                 if let Some(owner_id) = func.resolved_owner {
@@ -416,6 +447,8 @@ impl<'a> TestCouplingIndex<'a> {
                         .push(func.id);
                 }
                 self.prod_methods_by_name
+                    .entry(lang)
+                    .or_default()
                     .entry(func.decl.name.as_str())
                     .or_default()
                     .push(func.id);
@@ -433,6 +466,8 @@ impl<'a> TestCouplingIndex<'a> {
                         .push(func.id);
                 }
                 self.prod_methods_by_name
+                    .entry(lang)
+                    .or_default()
                     .entry(func.decl.name.as_str())
                     .or_default()
                     .push(func.id);
@@ -491,6 +526,7 @@ impl<'a> TestCouplingIndex<'a> {
         caller: &'a IndexedFunc,
         call_idx: usize,
     ) -> Vec<FuncId> {
+        let lang = self.codebase.file(caller.file_id).language;
         let call = &caller.decl.calls[call_idx];
         let receiver_ty = caller
             .resolved_call_receivers
@@ -507,39 +543,15 @@ impl<'a> TestCouplingIndex<'a> {
                 {
                     return Vec::new();
                 }
-                let resolver = imports::ImportResolver::new(self, self.max_reexport_depth);
-                if let Some(imported) = resolver.resolve_imported_free_funcs(
+                imports::ImportResolver::new(self, lang).resolve_free_in_scope(
                     caller.file_id,
                     self.is_test_func(caller),
+                    &caller.module_path,
                     call.callee.as_str(),
-                ) {
-                    return imported.funcs;
-                }
-                let in_mod = self.prod_free_in_mod(&caller.module_path, call.callee.as_str());
-                if !in_mod.is_empty() {
-                    return in_mod.to_vec();
-                }
-                let wildcard = resolver.resolve_wildcard_free_funcs(
-                    caller.file_id,
-                    self.is_test_func(caller),
-                    call.callee.as_str(),
-                );
-                if !wildcard.is_empty() {
-                    return wildcard;
-                }
-                if self
-                    .codebase
-                    .file_imports(caller.file_id)
-                    .contains(&call.callee)
-                    && let Some(candidates) = self.prod_free_by_name.get(call.callee.as_str())
-                    && candidates.len() == 1
-                {
-                    return vec![candidates[0]];
-                }
-                Vec::new()
+                )
             }
             CallKind::SameModule => self
-                .prod_free_in_mod(&caller.module_path, call.callee.as_str())
+                .prod_free_in_mod(lang, &caller.module_path, call.callee.as_str())
                 .to_vec(),
             CallKind::Method => receiver_ty.map_or_else(Vec::new, |owner_id| {
                 self.prod_methods_by_owner_name
@@ -555,36 +567,20 @@ impl<'a> TestCouplingIndex<'a> {
                         .cloned()
                         .unwrap_or_default();
                 }
-                let Some(CallReceiver::Named(path)) = call.receiver.as_ref() else {
-                    return Vec::new();
-                };
-                let target_mod = ModulePath::new(path.split("::").map(String::from).collect());
-                if call.callee == "default" {
-                    let resolved = imports::ImportResolver::new(self, self.max_reexport_depth)
-                        .resolve_module_export(&target_mod, "default", true);
-                    if !resolved.is_empty() {
-                        return resolved;
-                    }
+                let resolver = imports::ImportResolver::new(self, lang);
+                match call.receiver.as_ref() {
+                    Some(CallReceiver::Module(target_mod)) => resolver.resolve_module_free_call(
+                        target_mod,
+                        call.callee.as_str(),
+                        (!self.is_test_func(caller)).then_some(&caller.module_path),
+                    ),
+                    Some(CallReceiver::Named(path)) => resolver.resolve_scoped_free_call(
+                        caller,
+                        path.as_str(),
+                        call.callee.as_str(),
+                    ),
+                    _ => Vec::new(),
                 }
-                let direct: Vec<FuncId> = self
-                    .prod_free_named(call.callee.as_str())
-                    .iter()
-                    .copied()
-                    .filter(|&fid| {
-                        self.codebase
-                            .func(fid)
-                            .module_path
-                            .matches_qualified_path(path)
-                    })
-                    .collect();
-                if !direct.is_empty() {
-                    return direct;
-                }
-                if self.has_prod_module(&target_mod) {
-                    return imports::ImportResolver::new(self, self.max_reexport_depth)
-                        .resolve_module_export(&target_mod, call.callee.as_str(), false);
-                }
-                Vec::new()
             }
         }
     }

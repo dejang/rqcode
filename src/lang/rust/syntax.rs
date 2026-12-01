@@ -1,9 +1,11 @@
-use super::TsNode;
-use crate::ast::SyntaxTree;
+use super::{RustConventions, TsNode};
 use crate::ast::item::{
     CallReceiver, ImportOrigin, InterfaceImplRole, ModuleDecl, ParamAccess, ParamDecl, TypeRef,
     Visibility,
 };
+use crate::ast::{ModulePath, SyntaxTree};
+use crate::lang::workspace_util::normalize_rel_path;
+use std::collections::HashSet;
 use std::path::Path;
 
 pub(super) fn collect_leaf_idents(node: &TsNode<'_>, out: &mut Vec<String>) {
@@ -28,12 +30,10 @@ pub(super) fn rust_type_ref(raw: impl Into<String>) -> TypeRef {
 }
 
 pub(super) fn rust_scoped_receiver(ty_path: String) -> Option<CallReceiver> {
-    if ty_path.is_empty() {
-        None
-    } else if ty_path == "Self" {
-        Some(CallReceiver::SelfType)
-    } else {
-        Some(CallReceiver::Named(ty_path))
+    match ty_path.as_str() {
+        "" => None,
+        "Self" => Some(CallReceiver::SelfType),
+        _ => Some(CallReceiver::Named(ty_path)),
     }
 }
 
@@ -62,12 +62,9 @@ pub(super) fn has_explicit_visibility(node: &TsNode<'_>) -> bool {
 }
 
 pub(super) fn extract_visibility(node: &TsNode<'_>) -> Visibility {
-    for child in node.children() {
-        if child.kind() == "visibility_modifier" {
-            return parse_visibility_modifier(&child);
-        }
-    }
-    Visibility::Private
+    node.children()
+        .find(|c| c.kind() == "visibility_modifier")
+        .map_or(Visibility::Private, |c| parse_visibility_modifier(&c))
 }
 
 pub(super) fn extract_derives(attrs: &[String]) -> Vec<String> {
@@ -113,40 +110,32 @@ pub(super) fn has_test_attr(attrs: &[String]) -> bool {
 }
 
 pub(super) fn extract_function_params(node: &TsNode<'_>) -> (Option<ParamAccess>, Vec<ParamDecl>) {
-    let mut self_receiver = None;
-    let mut params = Vec::new();
+    let (mut self_receiver, mut params) = (None, Vec::new());
     let Some(param_list) = node.field("parameters") else {
         return (self_receiver, params);
     };
     for child in param_list.children() {
         if child.kind() == "self_parameter" {
-            let mut is_ref = false;
-            let mut is_mut = false;
-            for part in child.children() {
-                match part.kind().as_ref() {
-                    "&" => is_ref = true,
-                    "mutable_specifier" => is_mut = true,
-                    _ => {}
-                }
-            }
+            let is_ref = child.children().any(|p| p.kind() == "&");
+            let is_mut = child.children().any(|p| p.kind() == "mutable_specifier");
             self_receiver = Some(match (is_ref, is_mut) {
                 (true, true) => ParamAccess::MutableRef,
                 (true, false) => ParamAccess::SharedRef,
                 (false, _) => ParamAccess::Owned,
             });
         } else if child.kind() == "parameter" {
-            let param_name = child
+            let name = child
                 .field("pattern")
                 .and_then(|p| extract_pattern_ident(&p))
                 .unwrap_or_else(|| "_".to_string());
             let (type_name, access) = child
                 .field("type")
                 .map_or((None, ParamAccess::Unknown), |t| extract_base_type(&t));
-            if param_name == "self" {
+            if name == "self" {
                 self_receiver = Some(access);
             } else {
                 params.push(ParamDecl {
-                    name: param_name,
+                    name,
                     type_name,
                     access,
                 });
@@ -202,11 +191,7 @@ fn collect_path_segments(node: &TsNode<'_>, out: &mut Vec<String>) {
                 collect_path_segments(&path, out);
             }
             if let Some(name) = node.field("name") {
-                let text = name.text();
-                let trimmed = text.trim();
-                if !trimmed.is_empty() {
-                    out.push(trimmed.to_string());
-                }
+                collect_path_segments(&name, out);
             }
         }
         "generic_type" => {
@@ -216,10 +201,9 @@ fn collect_path_segments(node: &TsNode<'_>, out: &mut Vec<String>) {
         }
         "bracketed_type" => {}
         _ => {
-            let text = node.text();
-            let trimmed = text.trim();
+            let trimmed = node.text().trim().to_string();
             if !trimmed.is_empty() {
-                out.push(trimmed.to_string());
+                out.push(trimmed);
             }
         }
     }
@@ -234,8 +218,8 @@ pub(super) fn extract_base_type(node: &TsNode<'_>) -> (Option<TypeRef>, ParamAcc
             } else {
                 ParamAccess::SharedRef
             };
-            let inner_name = node.field("type").and_then(|t| extract_base_type(&t).0);
-            (inner_name, access)
+            let inner = node.field("type").and_then(|t| extract_base_type(&t).0);
+            (inner, access)
         }
         "type_identifier" | "scoped_type_identifier" => (
             Some(rust_type_ref(node.text().into_owned())),
@@ -243,22 +227,20 @@ pub(super) fn extract_base_type(node: &TsNode<'_>) -> (Option<TypeRef>, ParamAcc
         ),
         "generic_type" => {
             let outer = node.field("type").map(|t| t.text().into_owned());
-            let simple_outer = outer
+            let simple = outer
                 .as_deref()
                 .and_then(|s| s.rsplit("::").next())
                 .unwrap_or("");
-
             // Unwrap standard container wrappers so `Option<&mut Order>` resolves to `Order`.
             if matches!(
-                simple_outer,
+                simple,
                 "Option" | "Vec" | "Box" | "Arc" | "Rc" | "Mutex" | "RwLock" | "RefCell" | "Result"
             ) && let Some(args) = node.field("type_arguments")
+                && let Some(arg) = args
+                    .children()
+                    .find(|a| a.is_named() && a.kind() != "lifetime")
             {
-                for arg in args.children() {
-                    if arg.is_named() && arg.kind() != "lifetime" {
-                        return extract_base_type(&arg);
-                    }
-                }
+                return extract_base_type(&arg);
             }
             (outer.map(rust_type_ref), ParamAccess::Owned)
         }
@@ -270,55 +252,80 @@ pub(super) fn extract_base_type(node: &TsNode<'_>) -> (Option<TypeRef>, ParamAcc
 /// Extract the outer target type of a Rust `impl` block without unwrapping containers
 /// (`Vec<Foo>` stays `Vec`, `&str` / `()` / `[u8]` retain distinct textual names).
 pub(super) fn extract_impl_target_type(node: &TsNode<'_>) -> Option<TypeRef> {
-    match node.kind().as_ref() {
-        "type_identifier" | "scoped_type_identifier" | "primitive_type" => {
-            let text = node.text();
-            let trimmed = text.trim();
-            (!trimmed.is_empty()).then(|| rust_type_ref(trimmed))
-        }
-        "generic_type" => node.field("type").and_then(|t| {
-            let text = t.text();
-            let trimmed = text.trim();
-            (!trimmed.is_empty()).then(|| rust_type_ref(trimmed))
-        }),
-        _ => {
-            let text = node.text();
-            let trimmed = text.trim();
-            (!trimmed.is_empty()).then(|| TypeRef::Named(trimmed.to_string()))
-        }
+    let target = if node.kind() == "generic_type" {
+        node.field("type")?
+    } else {
+        node.clone()
+    };
+    let text = target.text();
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
     }
+    if matches!(
+        node.kind().as_ref(),
+        "type_identifier" | "scoped_type_identifier" | "primitive_type" | "generic_type"
+    ) {
+        Some(rust_type_ref(trimmed))
+    } else {
+        Some(TypeRef::Named(trimmed.to_string()))
+    }
+}
+
+fn is_flat_integration_test(path: &Path, conv: &RustConventions) -> bool {
+    let dir = path.parent().and_then(|p| p.file_name()?.to_str());
+    let stem = path
+        .file_name()
+        .and_then(|n| Some(conv.strip_extension(n.to_str()?)));
+    dir.is_some_and(|n| conv.integration_test_dirs.contains(&n))
+        && !path.components().any(|c| c.as_os_str() == conv.source_root)
+        && stem.is_some_and(|s| !conv.is_transparent_stem(s))
 }
 
 /// Per-file module context for resolving Rust `use` paths and relative type refs.
 #[derive(Clone, Copy)]
 pub(super) struct RustModuleScope<'a> {
     file_path: &'a Path,
-    current_module: &'a crate::ast::ModulePath,
-    declared_modules: &'a std::collections::HashSet<String>,
-    external_modules: &'a std::collections::HashSet<String>,
+    conventions: &'a RustConventions,
+    current_module: &'a ModulePath,
+    module_decls: &'a [ModuleDecl],
+    external_modules: &'a HashSet<String>,
+    inline_mods: &'a [String],
 }
 
 impl<'a> RustModuleScope<'a> {
     pub(super) const fn new(
         file_path: &'a Path,
-        current_module: &'a crate::ast::ModulePath,
-        declared_modules: &'a std::collections::HashSet<String>,
-        external_modules: &'a std::collections::HashSet<String>,
+        conventions: &'a RustConventions,
+        current_module: &'a ModulePath,
+        module_decls: &'a [ModuleDecl],
+        external_modules: &'a HashSet<String>,
     ) -> Self {
         Self {
             file_path,
+            conventions,
             current_module,
-            declared_modules,
+            module_decls,
             external_modules,
+            inline_mods: &[],
         }
     }
 
-    pub(super) fn is_declared_module(self, name: &str) -> bool {
-        self.declared_modules.contains(name)
+    pub(super) const fn with_inline_mods(mut self, inline_mods: &'a [String]) -> Self {
+        self.inline_mods = inline_mods;
+        self
     }
-    /// Normalize relative Rust type paths (`super::T`, `self::T`, `crate::...`) into canonical
-    /// module-qualified paths so `InterfaceImpl` resolution matches the declaring module scope.
-    pub(super) fn normalize_type_ref(self, ty_ref: TypeRef, in_test_module: bool) -> TypeRef {
+
+    pub(super) const fn inline_depth(self) -> usize {
+        self.inline_mods.len()
+    }
+
+    pub(super) fn is_declared_module(self, name: &str) -> bool {
+        self.module_decls.iter().any(|m| m.name == name)
+    }
+
+    /// Normalize relative Rust type paths (`super::T`, `self::T`, `crate::...`) to canonical form.
+    pub(super) fn normalize_type_ref(self, ty_ref: TypeRef) -> TypeRef {
         let TypeRef::Named(raw) = ty_ref else {
             return ty_ref;
         };
@@ -327,47 +334,63 @@ impl<'a> RustModuleScope<'a> {
             .filter(|s| !s.is_empty())
             .map(String::from)
             .collect();
-        if segs.len() < 2 {
-            return TypeRef::Named(raw);
-        }
-        let Some(name) = segs.pop() else {
+        let Some(name) = (segs.len() >= 2).then(|| segs.pop()).flatten() else {
             return TypeRef::Named(raw);
         };
-        if let Some(resolved_mod) = self.resolve_import_module(&segs, in_test_module) {
-            TypeRef::Named(format!("{resolved_mod}::{name}"))
-        } else {
-            TypeRef::Named(raw)
+        match self.resolve_import_module(&segs) {
+            Some(m) => TypeRef::Named(format!("{m}::{name}")),
+            None => TypeRef::Named(raw),
         }
     }
 
-    pub(super) fn resolve_import_module(
-        self,
-        raw_segments: &[String],
-        in_test_module: bool,
-    ) -> Option<crate::ast::ModulePath> {
+    pub(super) fn resolve_import_module(self, raw_segments: &[String]) -> Option<ModulePath> {
         let first = raw_segments.first()?.as_str();
+        let depth = self.inline_mods.len();
+        let (ovr_name, tail_idx) = match first {
+            "self" if depth == 0 => (raw_segments.get(1).map(String::as_str), 2),
+            "crate" if self.current_module.segments() == ["crate"] => {
+                (raw_segments.get(1).map(String::as_str), 2)
+            }
+            "super"
+                if depth > 0
+                    && raw_segments[..depth.min(raw_segments.len())]
+                        .iter()
+                        .all(|s| s == "super") =>
+            {
+                (raw_segments.get(depth).map(String::as_str), depth + 1)
+            }
+            _ if depth == 0 => (Some(first), 1),
+            _ => (None, 0),
+        };
+        if let Some(name) = ovr_name
+            && let Some(base) = self
+                .module_decls
+                .iter()
+                .find(|m| m.name == name)
+                .and_then(|m| m.resolved_module.as_ref())
+        {
+            let mut resolved = base.segments().to_vec();
+            for seg in &raw_segments[tail_idx..] {
+                apply_rust_module_segment(&mut resolved, seg)?;
+            }
+            return Some(ModulePath::new(resolved));
+        }
         let cur_segs = self.current_module.segments();
-        let is_tests_target =
-            cur_segs.first().map(String::as_str) == Some("tests") && cur_segs.len() >= 2;
-        let is_flat_integration_test = is_tests_target
-            && cur_segs.len() == 2
-            && !matches!(
-                self.file_path.file_name().and_then(|n| n.to_str()),
-                Some("main.rs" | "mod.rs" | "lib.rs")
-            );
+        let is_tests_target = cur_segs.len() >= 2
+            && self
+                .conventions
+                .integration_test_dirs
+                .contains(&cur_segs[0].as_str());
+        let is_flat = is_flat_integration_test(self.file_path, self.conventions);
         let mut resolved = Vec::new();
         match first {
             "crate" => {
                 if is_tests_target {
-                    if is_flat_integration_test
+                    let is_ext = is_flat
                         && raw_segments
                             .get(1)
-                            .is_some_and(|seg| self.external_modules.contains(seg))
-                    {
-                        resolved.push(String::from("tests"));
-                    } else {
-                        resolved.extend(cur_segs[..2].iter().cloned());
-                    }
+                            .is_some_and(|s| self.external_modules.contains(s));
+                    resolved.extend(cur_segs[..if is_ext { 1 } else { 2 }].iter().cloned());
                 } else {
                     resolved.push(String::from("crate"));
                 }
@@ -375,24 +398,23 @@ impl<'a> RustModuleScope<'a> {
                     apply_rust_module_segment(&mut resolved, seg)?;
                 }
             }
-            _ if matches!(first, "self" | "super") || self.declared_modules.contains(first) => {
-                let routes_to_tests_root = is_flat_integration_test
+            _ if matches!(first, "self" | "super")
+                || (depth == 0 && self.is_declared_module(first)) =>
+            {
+                let routes_to_tests_root = is_flat
+                    && depth == 0
                     && match first {
-                        "super" => false,
-                        "self" => {
-                            !in_test_module
-                                && raw_segments
-                                    .get(1)
-                                    .is_some_and(|seg| self.external_modules.contains(seg))
-                        }
-                        name => self.external_modules.contains(name),
+                        "self" => raw_segments
+                            .get(1)
+                            .is_some_and(|s| self.external_modules.contains(s)),
+                        name => name != "super" && self.external_modules.contains(name),
                     };
-                if routes_to_tests_root {
-                    resolved.push(String::from("tests"));
+                if routes_to_tests_root && let Some(root) = cur_segs.first() {
+                    resolved.push(root.clone());
                 } else {
                     resolved.extend(cur_segs.iter().cloned());
-                    if in_test_module && matches!(first, "self" | "super") {
-                        resolved.push(String::from("tests"));
+                    if matches!(first, "self" | "super") {
+                        resolved.extend(self.inline_mods.iter().cloned());
                     }
                 }
                 for seg in raw_segments {
@@ -401,20 +423,16 @@ impl<'a> RustModuleScope<'a> {
             }
             _ => return None,
         }
-        Some(crate::ast::ModulePath::new(resolved))
+        Some(ModulePath::new(resolved))
     }
 }
 
 pub(super) fn apply_rust_module_segment(buf: &mut Vec<String>, seg: &str) -> Option<()> {
     match seg {
         "self" => Some(()),
-        "super" => {
-            if buf.len() <= 1 {
-                return None;
-            }
+        "super" => (buf.len() > 1).then(|| {
             buf.pop();
-            Some(())
-        }
+        }),
         other => {
             buf.push(other.to_string());
             Some(())
@@ -425,18 +443,32 @@ pub(super) fn apply_rust_module_segment(buf: &mut Vec<String>, seg: &str) -> Opt
 pub(super) fn collect_top_level_mods(
     tree: &SyntaxTree,
     root: &TsNode<'_>,
-) -> (Vec<ModuleDecl>, std::collections::HashSet<String>) {
-    let mut mods = Vec::new();
-    let mut external_mod_names = std::collections::HashSet::new();
-    let mut pending_cfg_test = false;
+    conventions: &RustConventions,
+) -> (Vec<ModuleDecl>, HashSet<String>) {
+    let (mut mods, mut external_mods) = (Vec::new(), HashSet::new());
+    let (mut pending_cfg_test, mut pending_path) = (false, None);
+    let is_flat = is_flat_integration_test(tree.relative_path(), conventions);
     let mut compact = String::new();
     for child in root.children() {
         match child.kind().as_ref() {
             "attribute_item" => {
+                let raw = child.text();
                 compact.clear();
-                compact.extend(child.text().chars().filter(|c| !c.is_whitespace()));
-                if compact.contains("cfg(test)") {
-                    pending_cfg_test = true;
+                compact.extend(raw.chars().filter(|c| !c.is_whitespace()));
+                pending_cfg_test |= compact.contains("cfg(test)");
+                if let Some(inner) = raw
+                    .trim()
+                    .strip_prefix("#[")
+                    .and_then(|s| s.strip_suffix(']'))
+                    && let Some((lhs, rhs)) = inner.split_once('=')
+                    && lhs.trim() == "path"
+                    && let Some(rel) = rhs
+                        .trim()
+                        .strip_prefix('"')
+                        .and_then(|s| s.strip_suffix('"'))
+                    && !rel.is_empty()
+                {
+                    pending_path = Some(rel.to_string());
                 }
             }
             "line_comment" | "block_comment" => {}
@@ -445,27 +477,46 @@ pub(super) fn collect_top_level_mods(
                     .field("name")
                     .map(|n| n.text().into_owned())
                     .unwrap_or_default();
+                let path_attr = pending_path.take();
                 if !pending_cfg_test && name != "tests" && !name.is_empty() {
-                    if child.field("body").is_none() {
-                        external_mod_names.insert(name.clone());
+                    let is_ext = child.field("body").is_none();
+                    if is_ext {
+                        external_mods.insert(name.clone());
                     }
+                    let base = tree.relative_path().parent().unwrap_or(Path::new(""));
+                    let resolved_file_path = is_ext
+                        .then(|| {
+                            path_attr
+                                .as_deref()
+                                .and_then(|rel| normalize_rel_path(base, rel))
+                                .or_else(|| is_flat.then(|| base.join(format!("{name}.rs"))))
+                        })
+                        .flatten();
+                    let resolved_module = resolved_file_path
+                        .as_deref()
+                        .map(|p| conventions.module_path(p));
                     mods.push(ModuleDecl {
                         name,
                         visibility: extract_visibility(&child),
+                        resolved_module,
+                        resolved_file_path,
                         span: tree.node_span(&child),
                     });
                 }
                 pending_cfg_test = false;
             }
-            _ => pending_cfg_test = false,
+            _ => {
+                pending_cfg_test = false;
+                pending_path = None;
+            }
         }
     }
-    (mods, external_mod_names)
+    (mods, external_mods)
 }
 
 pub(super) fn classify_import_origin(
     raw_segments: &[String],
-    resolved: Option<&crate::ast::ModulePath>,
+    resolved: Option<&ModulePath>,
     symbol: &str,
 ) -> ImportOrigin {
     if resolved.is_some() {
@@ -498,29 +549,21 @@ pub(super) fn classify_import_origin(
 }
 
 pub(super) fn extract_trait_supertraits(node: &TsNode<'_>) -> Vec<TypeRef> {
-    let mut bases = Vec::new();
-    for child in node.children() {
-        if child.kind() != "trait_bounds" {
-            continue;
-        }
-        for bound in child.children() {
-            if !bound.is_named() || bound.kind() == "lifetime" {
-                continue;
-            }
-            if let (Some(ty), _) = extract_base_type(&bound) {
-                bases.push(ty);
-            }
-        }
+    let mut out = Vec::new();
+    for child in node.children().filter(|c| c.kind() == "trait_bounds") {
+        let iter = child
+            .children()
+            .filter(|b| b.is_named() && b.kind() != "lifetime");
+        out.extend(iter.filter_map(|b| extract_base_type(&b).0));
     }
-    bases
+    out
 }
 
 pub(super) fn classify_interface_impl_role(interface_name: &TypeRef) -> InterfaceImplRole {
-    match interface_name {
-        TypeRef::Named(name) if name.rsplit("::").next() == Some("Debug") => {
-            InterfaceImplRole::CustomDebugRepr
-        }
-        _ => InterfaceImplRole::Normal,
+    if matches!(interface_name, TypeRef::Named(n) if n.rsplit("::").next() == Some("Debug")) {
+        InterfaceImplRole::CustomDebugRepr
+    } else {
+        InterfaceImplRole::Normal
     }
 }
 
@@ -540,32 +583,15 @@ mod tests {
                 visit(&child, out);
             }
         }
-
-        let src = r"
-fn demo<T: std::ops::Add<Output = T>>(a: T, b: T) -> Vec<String> {
-    let _ = <T as std::ops::Add>::add(a, b);
-    let _: Option<&dyn ::std::fmt::Debug> = None;
-    Vec::<std::string::String>::new()
-}
-";
+        let src = "fn demo<T: std::ops::Add<Output = T>>(a: T, b: T) -> Vec<String> {\n\
+            let _ = <T as std::ops::Add>::add(a, b);\n\
+            let _: Option<&dyn ::std::fmt::Debug> = None;\n\
+            Vec::<std::string::String>::new()\n}";
         let tree = SyntaxTree::parse("src/paths.rs", "src/paths.rs", rust_language_spec(), src);
         let mut results = Vec::new();
         visit(&tree.root(), &mut results);
-
-        assert!(
-            results.contains(&(vec!["Vec".to_string()], "new".to_string())),
-            "expected turbofish Vec::<...>::new -> ([\"Vec\"], \"new\"), got {results:?}"
-        );
-        assert!(
-            results.contains(&(Vec::new(), "add".to_string())),
-            "expected qualified trait <T as Add>::add -> ([], \"add\"), got {results:?}"
-        );
-        assert!(
-            results.contains(&(
-                vec!["std".to_string(), "fmt".to_string()],
-                "Debug".to_string()
-            )),
-            "expected ::std::fmt::Debug -> ([\"std\", \"fmt\"], \"Debug\"), got {results:?}"
-        );
+        assert!(results.contains(&(vec!["Vec".to_string()], "new".to_string())));
+        assert!(results.contains(&(Vec::new(), "add".to_string())));
+        assert!(results.contains(&(vec!["std".into(), "fmt".into()], "Debug".into())));
     }
 }

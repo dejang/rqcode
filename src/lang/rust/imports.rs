@@ -1,4 +1,5 @@
 use super::TsNode;
+use super::expr;
 use super::syntax;
 use crate::ast::SyntaxTree;
 use crate::ast::item::{
@@ -57,9 +58,7 @@ impl<'a, 'b> RustImportExtractor<'a, 'b> {
         alias: Option<String>,
         ctx: &UseContext<'_>,
     ) {
-        let resolved_module = self
-            .scope
-            .resolve_import_module(&raw_segments, ctx.in_test_module);
+        let resolved_module = self.scope.resolve_import_module(&raw_segments);
         let origin =
             syntax::classify_import_origin(&raw_segments, resolved_module.as_ref(), &symbol);
         let raw_specifier = (!raw_segments.is_empty()).then(|| raw_segments.join("::"));
@@ -124,6 +123,32 @@ impl<'a, 'b> RustImportExtractor<'a, 'b> {
         });
     }
 
+    fn record_named_or_namespace(
+        &mut self,
+        mut segs: Vec<String>,
+        symbol: String,
+        alias: Option<String>,
+        ctx: &UseContext<'_>,
+    ) {
+        if segs.is_empty()
+            && self.scope.inline_depth() == 0
+            && self.scope.is_declared_module(&symbol)
+        {
+            segs.push(String::from("self"));
+        }
+        if segs.is_empty() {
+            self.record_import(
+                vec![symbol.clone()],
+                ImportKind::Namespace,
+                String::new(),
+                alias.or(Some(symbol)),
+                ctx,
+            );
+        } else {
+            self.record_import(segs, ImportKind::Named, symbol, alias, ctx);
+        }
+    }
+
     fn collect_use_tree(
         &mut self,
         node: &TsNode<'a>,
@@ -131,18 +156,15 @@ impl<'a, 'b> RustImportExtractor<'a, 'b> {
         ctx: &UseContext<'_>,
     ) {
         match node.kind().as_ref() {
-            "identifier" => {
+            "identifier" | "self" => {
                 let symbol = node.text().into_owned();
                 if symbol == "self" {
                     let mut segs = prefix.clone();
                     if let Some(mod_sym) = segs.pop() {
-                        if segs.is_empty() && self.scope.is_declared_module(&mod_sym) {
-                            segs.push(String::from("self"));
-                        }
-                        self.record_import(segs, ImportKind::Named, mod_sym, None, ctx);
+                        self.record_named_or_namespace(segs, mod_sym, None, ctx);
                     }
                 } else {
-                    self.record_import(prefix.clone(), ImportKind::Named, symbol, None, ctx);
+                    self.record_named_or_namespace(prefix.clone(), symbol, None, ctx);
                 }
             }
             "scoped_identifier" => {
@@ -150,7 +172,7 @@ impl<'a, 'b> RustImportExtractor<'a, 'b> {
                 let mut segs = prefix.clone();
                 segs.extend(text.split("::").filter(|s| !s.is_empty()).map(String::from));
                 if let Some(symbol) = segs.pop() {
-                    self.record_import(segs, ImportKind::Named, symbol, None, ctx);
+                    self.record_named_or_namespace(segs, symbol, None, ctx);
                 }
             }
             "use_as_clause" => {
@@ -164,10 +186,7 @@ impl<'a, 'b> RustImportExtractor<'a, 'b> {
                             let Some(parent_sym) = segs.pop() else { return };
                             symbol = parent_sym;
                         }
-                        if segs.is_empty() && self.scope.is_declared_module(&symbol) {
-                            segs.push(String::from("self"));
-                        }
-                        self.record_import(segs, ImportKind::Named, symbol, alias, ctx);
+                        self.record_named_or_namespace(segs, symbol, alias, ctx);
                     }
                 }
             }
@@ -181,7 +200,7 @@ impl<'a, 'b> RustImportExtractor<'a, 'b> {
                         .filter(|s| !s.is_empty())
                         .map(String::from),
                 );
-                if !(ctx.in_test_module && segs.len() == 1 && segs[0] == "super") {
+                if !expr::is_same_module_prefix(&segs, self.scope.inline_depth()) {
                     self.record_import(segs, ImportKind::Wildcard, "*".to_string(), None, ctx);
                 }
             }

@@ -150,30 +150,41 @@ impl<'a> ModuleImportParser<'a> {
 
     pub(super) fn parse_reexport(&self, node: &TsNode<'_>) -> Option<ExportClauseResult> {
         let span = self.tree.node_span(node);
-        let source_field = node.field("source");
-        let raw_source_specifier = source_field.map(|s| syntax::unquote_string(&s.text()));
-        let has_source = raw_source_specifier.is_some();
-        let source_module = raw_source_specifier.as_deref().and_then(|spec| {
-            if self.conventions.is_asset_specifier(spec) {
-                return None;
+        let raw_src = node
+            .field("source")
+            .map(|s| syntax::unquote_string(&s.text()));
+        let has_source = raw_src.is_some();
+        let src_mod = raw_src
+            .as_deref()
+            .filter(|spec| !self.conventions.is_asset_specifier(spec))
+            .and_then(|spec| syntax::resolve_relative_module_path(self.base_dir, spec));
+        let origin = match raw_src.as_deref() {
+            None => ExportOrigin::Local,
+            Some(_) if src_mod.is_some() => ExportOrigin::DirectInternal,
+            Some(spec)
+                if coupling::classify_import_origin(spec, None, self.conventions)
+                    == ImportOrigin::Project =>
+            {
+                ExportOrigin::DirectUnresolvedProject
             }
-            syntax::resolve_relative_module_path(self.base_dir, spec)
-        });
-        let source_origin = if !has_source {
-            ExportOrigin::Local
-        } else if source_module.is_some() {
-            ExportOrigin::DirectInternal
-        } else {
-            ExportOrigin::DirectExternal
+            Some(_) => ExportOrigin::DirectExternal,
+        };
+        let make = |symbol, exported_name, is_default, is_wildcard| ExportDecl {
+            source_module: src_mod.clone(),
+            raw_source_specifier: raw_src.clone(),
+            target_scope: ImportTargetScope::ExactModule,
+            symbol,
+            exported_name,
+            is_default,
+            is_wildcard,
+            visibility: Visibility::Public,
+            origin,
+            span: span.clone(),
         };
 
         if let Some(clause) = node.children().find(|c| c.kind() == "export_clause") {
-            let mut exports = Vec::new();
-            let mut local_exported = Vec::new();
-            for spec in clause.children() {
-                if spec.kind() != "export_specifier" {
-                    continue;
-                }
+            let (mut exports, mut local_exported) = (Vec::new(), Vec::new());
+            for spec in clause.children().filter(|c| c.kind() == "export_specifier") {
                 let Some(name_node) = spec.field("name") else {
                     continue;
                 };
@@ -185,18 +196,7 @@ impl<'a> ModuleImportParser<'a> {
                 if !has_source {
                     local_exported.push((raw_name.clone(), is_default));
                 }
-                exports.push(ExportDecl {
-                    source_module: source_module.clone(),
-                    raw_source_specifier: raw_source_specifier.clone(),
-                    target_scope: ImportTargetScope::ExactModule,
-                    symbol: raw_name,
-                    exported_name,
-                    is_default,
-                    is_wildcard: false,
-                    visibility: Visibility::Public,
-                    origin: source_origin,
-                    span: span.clone(),
-                });
+                exports.push(make(raw_name, exported_name, is_default, false));
             }
             return Some(ExportClauseResult {
                 exports,
@@ -205,27 +205,15 @@ impl<'a> ModuleImportParser<'a> {
         }
 
         if let Some(ns_export) = node.children().find(|c| c.kind() == "namespace_export") {
-            let exported_name = ns_export
+            let name = ns_export
                 .children()
                 .find(TsNode::is_named)
                 .map(|n| syntax::unquote_string(&n.text()))
                 .unwrap_or_default();
-            let exports = if has_source && !exported_name.is_empty() {
-                vec![ExportDecl {
-                    source_module,
-                    raw_source_specifier,
-                    target_scope: ImportTargetScope::ExactModule,
-                    symbol: String::new(),
-                    exported_name,
-                    is_default: false,
-                    is_wildcard: true,
-                    visibility: Visibility::Public,
-                    origin: source_origin,
-                    span,
-                }]
-            } else {
-                Vec::new()
-            };
+            let exports = (has_source && !name.is_empty())
+                .then(|| make(String::new(), name, false, true))
+                .into_iter()
+                .collect();
             return Some(ExportClauseResult {
                 exports,
                 local_exported: Vec::new(),
@@ -234,22 +222,10 @@ impl<'a> ModuleImportParser<'a> {
 
         if has_source && syntax::has_modifier_token(node, "*") {
             return Some(ExportClauseResult {
-                exports: vec![ExportDecl {
-                    source_module,
-                    raw_source_specifier,
-                    target_scope: ImportTargetScope::ExactModule,
-                    symbol: String::new(),
-                    exported_name: String::new(),
-                    is_default: false,
-                    is_wildcard: true,
-                    visibility: Visibility::Public,
-                    origin: source_origin,
-                    span,
-                }],
+                exports: vec![make(String::new(), String::new(), false, true)],
                 local_exported: Vec::new(),
             });
         }
-
         None
     }
 }

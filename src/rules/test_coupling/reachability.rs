@@ -146,9 +146,10 @@ impl<'a> ReachabilityChecker<'a> {
                 continue;
             }
             let file_id = FileId(file_idx);
+            let resolver = ImportResolver::new(self.index, file.language);
             for ident in &file.top_level_idents {
-                for fid in ImportResolver::new(self.index, self.index.max_reexport_depth())
-                    .ident_targets(file_id, false, &file.module_path, ident.as_str(), true)
+                for fid in
+                    resolver.ident_targets(file_id, false, &file.module_path, ident.as_str(), true)
                 {
                     let target = codebase.func(fid);
                     calls_by_module.insert((&file.module_path, fid));
@@ -199,7 +200,8 @@ impl<'a> ReachabilityChecker<'a> {
     }
 
     fn seed_ident_roots(&mut self, file_id: FileId, module_path: &'a ModulePath, ident: &'a str) {
-        for fid in ImportResolver::new(self.index, self.index.max_reexport_depth()).ident_targets(
+        let lang = self.index.codebase().file(file_id).language;
+        for fid in ImportResolver::new(self.index, lang).ident_targets(
             file_id,
             false,
             module_path,
@@ -250,6 +252,7 @@ impl<'a> ReachabilityChecker<'a> {
 
     fn collect_may_call_edges(&self, func: &'a IndexedFunc, edges: &mut Vec<FuncId>) {
         let codebase = self.index.codebase();
+        let lang = codebase.file(func.file_id).language;
         for (call_idx, call) in func.decl.calls.iter().enumerate() {
             let before = edges.len();
             edges.extend(self.index.resolve_prod_call(func, call_idx));
@@ -280,7 +283,7 @@ impl<'a> ReachabilityChecker<'a> {
             if (unresolved || open_dispatch)
                 && matches!(call.kind, CallKind::Method | CallKind::Scoped)
             {
-                for &cand_id in self.index.prod_methods_named(call.callee.as_str()) {
+                for &cand_id in self.index.prod_methods_named(lang, call.callee.as_str()) {
                     if self
                         .index
                         .is_callable_from(codebase.func(cand_id), &func.module_path)
@@ -294,6 +297,7 @@ impl<'a> ReachabilityChecker<'a> {
 
     fn collect_member_ref_edges(&self, func: &'a IndexedFunc, edges: &mut Vec<FuncId>) {
         let codebase = self.index.codebase();
+        let lang = codebase.file(func.file_id).language;
         for (idx, access) in func.decl.field_accesses.iter().enumerate() {
             let name = access.field_name.as_str();
             let mut fallback = true;
@@ -307,7 +311,7 @@ impl<'a> ReachabilityChecker<'a> {
                     && !self.index.has_declared_field(owner_id, name);
             }
             if fallback {
-                for &cand_id in self.index.prod_methods_named(name) {
+                for &cand_id in self.index.prod_methods_named(lang, name) {
                     if self
                         .index
                         .is_callable_from(codebase.func(cand_id), &func.module_path)
@@ -321,19 +325,29 @@ impl<'a> ReachabilityChecker<'a> {
 
     fn collect_ident_edges(&self, func: &'a IndexedFunc, edges: &mut Vec<FuncId>) {
         let codebase = self.index.codebase();
+        let file = codebase.file(func.file_id);
+        let lang = file.language;
+        let resolver = ImportResolver::new(self.index, lang);
         for ident in &func.decl.referenced_idents {
-            edges.extend(
-                ImportResolver::new(self.index, self.index.max_reexport_depth()).ident_targets(
-                    func.file_id,
-                    false,
-                    &func.module_path,
-                    ident.as_str(),
-                    false,
-                ),
-            );
+            edges.extend(resolver.ident_targets(
+                func.file_id,
+                false,
+                &func.module_path,
+                ident.as_str(),
+                false,
+            ));
         }
+        let sep = file.member_separator;
         for ident in &func.decl.scoped_ident_refs {
-            for &fid in self.index.prod_methods_named(ident.as_str()) {
+            let leaf = if !sep.is_empty()
+                && let Some((ns, sym)) = ident.rsplit_once(sep)
+            {
+                edges.extend(resolver.resolve_scoped_free_call(func, ns, sym));
+                sym
+            } else {
+                ident.as_str()
+            };
+            for &fid in self.index.prod_methods_named(lang, leaf) {
                 if self
                     .index
                     .is_callable_from(codebase.func(fid), &func.module_path)

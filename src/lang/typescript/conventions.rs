@@ -33,6 +33,7 @@ pub struct TypeScriptConventions {
     pub dependency_sections: Vec<String>,
     pub default_package_entries: Vec<String>,
     pub export_conditions: Vec<String>,
+    pub fallback_path_aliases: Vec<(String, Vec<String>)>,
     pub max_manifest_bytes: u64,
     pub max_tsconfig_depth: usize,
 }
@@ -185,6 +186,10 @@ impl Default for TypeScriptConventions {
             export_conditions: owned_list(&[
                 "types", "import", "default", "require", "module", "browser", "node",
             ]),
+            fallback_path_aliases: vec![
+                (String::from("@/"), owned_list(&["src", ""])),
+                (String::from("~/"), owned_list(&["", "src"])),
+            ],
             max_manifest_bytes: 1024 * 1024,
             max_tsconfig_depth: 32,
         }

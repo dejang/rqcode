@@ -554,13 +554,13 @@ impl<'a> SwiftTypeIndex<'a> {
                 self.type_properties.get(simple)
             })
         });
-        SwiftBodyContext {
+        SwiftBodyContext::new(
             owner_methods,
             owner_properties,
-            transparent_wrappers: &self.conventions.transparent_type_wrappers,
+            &self.conventions.transparent_type_wrappers,
             is_static_method,
             param_names,
-        }
+        )
     }
 }
 

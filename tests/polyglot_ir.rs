@@ -91,6 +91,7 @@ fn make_file(rel: &str, module: &[&str], sep: &'static str) -> (SyntaxTree, File
     let ast = FileAst {
         path: rel.into(),
         relative_path: rel.into(),
+        implicit_scope_root: None,
         module_path: ModulePath::new(module.iter().map(|s| (*s).to_string()).collect()),
         language: spec.id(),
         member_separator: sep,

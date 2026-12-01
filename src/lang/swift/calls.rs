@@ -1,32 +1,12 @@
 use super::SwiftNode;
 use super::behavior;
-use super::expr;
+use super::expr::{self, SwiftBodyContext};
 use super::syntax;
 use crate::ast::SyntaxTree;
 use crate::ast::item::{CallKind, CallReceiver, CallSite, TypeRef};
 use crate::diagnostic::Span;
 use crate::lang::common::BodyAccumulator;
 use std::collections::HashSet;
-
-#[derive(Clone, Copy)]
-pub(super) struct SwiftBodyContext<'b> {
-    pub(super) owner_methods: Option<&'b HashSet<String>>,
-    pub(super) owner_properties: Option<&'b HashSet<String>>,
-    pub(super) transparent_wrappers: &'b [String],
-    pub(super) is_static_method: bool,
-    pub(super) param_names: &'b [String],
-}
-
-pub(super) fn is_implicit_self_property(
-    is_static_method: bool,
-    owner_properties: Option<&HashSet<String>>,
-    shadowed: &HashSet<String>,
-    name: &str,
-) -> bool {
-    !is_static_method
-        && owner_properties.is_some_and(|p| p.contains(name))
-        && !shadowed.contains(name)
-}
 
 pub(super) struct SwiftCallRecorder<'a, 'b> {
     tree: &'a SyntaxTree,
@@ -99,23 +79,10 @@ impl<'a, 'b> SwiftCallRecorder<'a, 'b> {
                 Vec::new(),
                 span,
             );
-        } else if (!self.shadowed.contains(name.as_str())
-            && self
-                .ctx
-                .owner_methods
-                .is_some_and(|m| m.contains(name.as_str())))
-            || is_implicit_self_property(
-                self.ctx.is_static_method,
-                self.ctx.owner_properties,
-                self.shadowed,
-                name.as_str(),
-            )
+        } else if let Some(receiver) = self
+            .ctx
+            .implicit_self_call_receiver(self.shadowed, name.as_str())
         {
-            let receiver = if self.ctx.is_static_method {
-                CallReceiver::SelfType
-            } else {
-                CallReceiver::SelfInstance
-            };
             self.acc.push_call(CallSite {
                 kind: CallKind::Method,
                 callee: name,
@@ -156,7 +123,7 @@ impl<'a, 'b> SwiftCallRecorder<'a, 'b> {
         while target.kind() == "as_expression"
             && target
                 .field("type")
-                .and_then(|t| syntax::extract_type_ref(&t, self.ctx.transparent_wrappers))
+                .and_then(|t| syntax::extract_type_ref(&t, self.ctx.transparent_wrappers()))
                 .is_none()
         {
             let Some(inner) = expr::unwrap_expr_child(&target) else {
@@ -184,16 +151,7 @@ impl<'a, 'b> SwiftCallRecorder<'a, 'b> {
                     self.record_type_member_call(obj_name, member, span);
                     return;
                 }
-                if is_implicit_self_property(
-                    self.ctx.is_static_method,
-                    self.ctx.owner_properties,
-                    self.shadowed,
-                    &obj_name,
-                ) {
-                    CallReceiver::field_path(CallReceiver::SelfInstance, vec![obj_name])
-                } else {
-                    CallReceiver::Named(obj_name)
-                }
+                self.ctx.named_call_receiver(self.shadowed, obj_name)
             }
             "navigation_expression" => {
                 if let Some(qualified) = expr::extract_qualified_type_path(&target) {
@@ -236,19 +194,14 @@ impl<'a, 'b> SwiftCallRecorder<'a, 'b> {
             "self_expression" => CallReceiver::SelfInstance,
             "simple_identifier" => {
                 let root = cur.text().into_owned();
-                if is_implicit_self_property(
-                    self.ctx.is_static_method,
-                    self.ctx.owner_properties,
-                    self.shadowed,
-                    &root,
-                ) {
+                if self.ctx.is_implicit_self_property(self.shadowed, &root) {
                     fields.push(root);
                     CallReceiver::SelfInstance
                 } else {
                     CallReceiver::Named(root)
                 }
             }
-            _ => match expr::infer_expr_origin(&cur, self.ctx.transparent_wrappers).0 {
+            _ => match self.ctx.infer_expr_origin(&cur, self.shadowed).into_type() {
                 Some(TypeRef::SelfType) => CallReceiver::SelfType,
                 Some(TypeRef::Named(ty_name)) => CallReceiver::Named(ty_name),
                 None => return CallReceiver::Named(target.text().into_owned()),
@@ -259,10 +212,10 @@ impl<'a, 'b> SwiftCallRecorder<'a, 'b> {
     }
 
     fn fallback_receiver(&self, node: &SwiftNode<'a>) -> CallReceiver {
-        match expr::infer_expr_origin(node, self.ctx.transparent_wrappers) {
-            (Some(TypeRef::SelfType), _) => CallReceiver::SelfType,
-            (Some(TypeRef::Named(ty_name)), _) => CallReceiver::Named(ty_name),
-            _ => CallReceiver::Named(node.text().into_owned()),
+        match self.ctx.infer_expr_origin(node, self.shadowed).into_type() {
+            Some(TypeRef::SelfType) => CallReceiver::SelfType,
+            Some(TypeRef::Named(ty_name)) => CallReceiver::Named(ty_name),
+            None => CallReceiver::Named(node.text().into_owned()),
         }
     }
 }

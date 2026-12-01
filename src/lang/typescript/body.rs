@@ -273,7 +273,7 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
             _ => (
                 String::new(),
                 false,
-                self.ctx.infer_expr_origin(&target).0,
+                super::expr::infer_expr_origin(&target, self.ctx.namespace_imports()).into_type(),
                 false,
             ),
         };
@@ -342,28 +342,19 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
             return;
         }
         let name = name_node.text().into_owned();
-        let annotated = node
+        if let Some(annotated) = node
             .field("type")
-            .and_then(|t| syntax::extract_type_ref(&t));
-        if annotated.is_some() {
-            self.acc.push_local_binding(LocalBinding {
-                name,
-                type_name: annotated,
-                init_receiver: None,
-                init_callee: None,
-            });
+            .and_then(|t| syntax::extract_type_ref(&t))
+        {
+            self.acc
+                .push_local_binding(LocalBinding::typed(name, Some(annotated)));
             return;
         }
-        if let Some(val) = node.field("value") {
-            let (type_name, init_receiver, init_callee) = self.ctx.infer_expr_origin(&val);
-            if type_name.is_some() || init_callee.is_some() {
-                self.acc.push_local_binding(LocalBinding {
-                    name,
-                    type_name,
-                    init_receiver,
-                    init_callee,
-                });
-            }
+        if let Some(binding) = node.field("value").and_then(|v| {
+            super::expr::infer_expr_origin(&v, self.ctx.namespace_imports())
+                .into_local_binding(name)
+        }) {
+            self.acc.push_local_binding(binding);
         }
     }
 
@@ -375,7 +366,8 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
             _ => (
                 String::new(),
                 false,
-                self.ctx.infer_expr_origin(&unwrapped).0,
+                super::expr::infer_expr_origin(&unwrapped, self.ctx.namespace_imports())
+                    .into_type(),
             ),
         };
         let target = PatternReadTarget {
@@ -400,7 +392,7 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
                 self.acc.push_call(CallSite {
                     kind: CallKind::Scoped,
                     callee: String::from("default"),
-                    receiver: Some(CallReceiver::Named(target_mod.to_string())),
+                    receiver: Some(CallReceiver::Module(target_mod)),
                     arg_receivers: Vec::new(),
                     is_assertion: false,
                     span,
@@ -476,7 +468,9 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
                 self.record_nested_member_call(&obj, callee, arg_receivers, is_assertion, span);
             }
             _ => {
-                let receiver = if let (Some(ty), _, _) = self.ctx.infer_expr_origin(&obj) {
+                let receiver = if let Some(ty) =
+                    super::expr::infer_expr_origin(&obj, self.ctx.namespace_imports()).into_type()
+                {
                     match ty {
                         TypeRef::SelfType => CallReceiver::SelfType,
                         TypeRef::Named(name) => CallReceiver::Named(name),
@@ -507,7 +501,7 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
         let obj_name = obj.text().into_owned();
         if let Some(ns_mod) = self.ctx.namespace_imports().get(&obj_name) {
             self.acc.record_scoped_type_call(
-                CallReceiver::Named(ns_mod.to_string()),
+                CallReceiver::Module(ns_mod.clone()),
                 None,
                 callee,
                 arg_receivers,

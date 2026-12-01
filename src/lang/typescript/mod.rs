@@ -406,7 +406,11 @@ export const compute = (a: DefaultOrder, b: Aliased, c: models.Order): number =>
         assert!(compute.decl.calls.iter().any(|c| {
             c.kind == CallKind::Scoped
                 && c.callee == "helper"
-                && c.receiver == Some(CallReceiver::Named("src::models".into()))
+                && c.receiver
+                    == Some(CallReceiver::Module(ModulePath::new(vec![
+                        "src".into(),
+                        "models".into(),
+                    ])))
         }));
     }
 

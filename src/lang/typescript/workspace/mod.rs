@@ -106,11 +106,17 @@ impl TsWorkspaceResolver<'_> {
             let Some(spec) = exp.raw_source_specifier.as_deref() else {
                 return;
             };
-            if let SpecifierOutcome::Resolved(mod_path) =
-                self.resolve_specifier(file_dir, tsconfig.as_ref(), spec)
-            {
-                exp.source_module = Some(mod_path);
-                exp.origin = ExportOrigin::DirectInternal;
+            match self.resolve_specifier(file_dir, tsconfig.as_ref(), spec) {
+                SpecifierOutcome::Resolved(mod_path) => {
+                    exp.source_module = Some(mod_path);
+                    exp.origin = ExportOrigin::DirectInternal;
+                }
+                SpecifierOutcome::ExternalDep => {
+                    if exp.origin == ExportOrigin::DirectUnresolvedProject {
+                        exp.origin = ExportOrigin::DirectExternal;
+                    }
+                }
+                SpecifierOutcome::Unresolved => {}
             }
         });
 
@@ -189,6 +195,27 @@ impl TsWorkspaceResolver<'_> {
             && let Some(mod_path) = self.lookup_candidate(&candidate)
         {
             return SpecifierOutcome::Resolved(mod_path);
+        }
+
+        // 6. Conventional project aliases when the active `tsconfig.json` defines no `paths`.
+        if !tsconfig.is_some_and(|cfg| cfg.has_paths) {
+            for (prefix, bases) in &self.conventions.fallback_path_aliases {
+                if let Some(rest) = spec.strip_prefix(prefix.as_str()) {
+                    let pkg_dir = self.packages.nearest_package_dir(file_dir);
+                    for base in bases {
+                        let root_dir = if base.is_empty() {
+                            pkg_dir.clone()
+                        } else {
+                            pkg_dir.join(base)
+                        };
+                        if let Some(candidate) = normalize_rel_path(&root_dir, rest)
+                            && let Some(mod_path) = self.lookup_candidate(&candidate)
+                        {
+                            return SpecifierOutcome::Resolved(mod_path);
+                        }
+                    }
+                }
+            }
         }
 
         SpecifierOutcome::Unresolved

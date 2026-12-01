@@ -214,6 +214,8 @@ pub enum CallReceiver {
     SelfType,
     /// Named local variable, parameter, module, or type (`order.total()`, `Order::new()`).
     Named(String),
+    /// Frontend-resolved canonical module path (e.g., TS namespace import or dynamic `import()`).
+    Module(ModulePath),
     /// Flattened, non-empty field-access chain rooted at `base` (construct via [`Self::field_path`]).
     FieldPath {
         base: Box<Self>,
@@ -252,7 +254,7 @@ impl CallReceiver {
         match self {
             Self::Named(name) => Some(name.as_str()),
             Self::FieldPath { base, .. } => base.root_named(),
-            Self::SelfInstance | Self::SelfType => None,
+            Self::SelfInstance | Self::SelfType | Self::Module(_) => None,
         }
     }
 
@@ -262,7 +264,7 @@ impl CallReceiver {
         match self {
             Self::SelfInstance | Self::SelfType => true,
             Self::FieldPath { base, .. } => base.is_self_rooted(),
-            Self::Named(_) => false,
+            Self::Named(_) | Self::Module(_) => false,
         }
     }
 }
@@ -294,6 +296,20 @@ pub struct LocalBinding {
     pub type_name: Option<TypeRef>,
     pub init_receiver: Option<CallReceiver>,
     pub init_callee: Option<String>,
+    pub init_call_kind: Option<CallKind>,
+}
+
+impl LocalBinding {
+    #[must_use]
+    pub const fn typed(name: String, type_name: Option<TypeRef>) -> Self {
+        Self {
+            name,
+            type_name,
+            init_receiver: None,
+            init_callee: None,
+            init_call_kind: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

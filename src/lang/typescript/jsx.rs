@@ -104,7 +104,7 @@ impl<'a, 'b, 'c> TsJsxWalker<'a, 'b, 'c> {
         if cur.kind() == "identifier" {
             let root = cur.text().into_owned();
             let (kind, receiver) = if let Some(ns_mod) = self.namespace_imports.get(&root) {
-                (CallKind::Scoped, CallReceiver::Named(ns_mod.to_string()))
+                (CallKind::Scoped, CallReceiver::Module(ns_mod.clone()))
             } else if root.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
                 (CallKind::Scoped, CallReceiver::Named(root))
             } else {
@@ -204,7 +204,11 @@ export function Page() {
         assert!(page.calls.iter().any(|c| {
             c.kind == CallKind::Scoped
                 && c.callee == "Badge"
-                && c.receiver == Some(CallReceiver::Named("src::ui".into()))
+                && c.receiver
+                    == Some(CallReceiver::Module(ModulePath::new(vec![
+                        "src".into(),
+                        "ui".into(),
+                    ])))
         }));
         assert!(page.calls.iter().any(|c| {
             c.kind == CallKind::Scoped

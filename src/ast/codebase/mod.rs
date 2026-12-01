@@ -15,8 +15,8 @@ pub use self::module_graph::{ModuleEdge, ModuleEdgeKind, ModuleGraph, ModuleId, 
 pub use self::surface::{EffectiveVisibility, PublicSurface};
 
 use self::bind::FunctionBinder;
+use self::call_resolve::FuncIndex;
 use self::surface_build::SurfaceBuilder;
-use crate::ast::item::ImportKind;
 use crate::ast::{FileAst, FileRole, ModulePath, SyntaxTree};
 use crate::diagnostic::Span;
 use std::collections::{HashMap, HashSet};
@@ -29,9 +29,7 @@ pub struct Codebase {
     types: Vec<IndexedType>,
     functions: Vec<IndexedFunc>,
     file_by_rel_path: HashMap<std::path::PathBuf, FileId>,
-    free_funcs_by_name: HashMap<String, Vec<FuncId>>,
     func_param_types: Vec<HashSet<TypeId>>,
-    file_imports_by_local_name: Vec<HashSet<String>>,
     file_visibility_bypass_modules: Vec<Vec<ModulePath>>,
     is_binary_only_package: bool,
     interface_impls: Vec<ResolvedInterfaceImpl>,
@@ -70,7 +68,6 @@ impl Codebase {
         let binder = FunctionBinder::new(&files, &types);
         let interface_impls = binder.resolve_interface_impls(&files, &types);
         let mut functions = Vec::new();
-        let mut free_funcs_by_name: HashMap<String, Vec<FuncId>> = HashMap::new();
 
         for (file_idx, file) in files.iter().enumerate() {
             let file_id = FileId(file_idx);
@@ -79,19 +76,15 @@ impl Codebase {
                 let id = FuncId(functions.len());
                 if !is_test_file && !decl.role.is_test_code() {
                     has_binary_entry |= decl.role.is_entrypoint();
-                    if decl.is_free_function() {
-                        free_funcs_by_name
-                            .entry(decl.name.clone())
-                            .or_default()
-                            .push(id);
-                    }
                 }
                 functions.push(binder.bind_func(id, file_id, file, decl));
             }
         }
-        binder.finalize_functions(&mut functions);
+        let func_index = FuncIndex::build(&files, &types, &functions);
+        binder.finalize_functions(&func_index, &mut functions);
         drop(binder);
-        self::call_resolve::resolve_callees(&files, &types, &mut functions);
+        func_index.resolve_all_callees(&mut functions);
+        drop(func_index);
 
         let func_param_types = functions
             .iter()
@@ -99,16 +92,6 @@ impl Codebase {
                 f.resolved_params
                     .iter()
                     .filter_map(|p| p.resolved_type)
-                    .collect()
-            })
-            .collect();
-        let file_imports_by_local_name = files
-            .iter()
-            .map(|f| {
-                f.imports
-                    .iter()
-                    .filter(|imp| imp.kind != ImportKind::Wildcard)
-                    .map(|imp| imp.local_name().to_string())
                     .collect()
             })
             .collect();
@@ -133,9 +116,7 @@ impl Codebase {
             types,
             functions,
             file_by_rel_path,
-            free_funcs_by_name,
             func_param_types,
-            file_imports_by_local_name,
             file_visibility_bypass_modules,
             is_binary_only_package,
             interface_impls,
@@ -207,11 +188,6 @@ impl Codebase {
     }
 
     #[must_use]
-    pub fn file_imports(&self, file_id: FileId) -> &HashSet<String> {
-        &self.file_imports_by_local_name[file_id.0]
-    }
-
-    #[must_use]
     pub fn inherent_methods_for(&self, type_id: TypeId) -> Vec<&IndexedFunc> {
         self.functions
             .iter()
@@ -256,13 +232,7 @@ impl Codebase {
     /// Analyze where unit and integration tests exercising `type_id` are located.
     #[must_use]
     pub fn tests_for(&self, type_id: TypeId) -> TypeTestProfile<'_> {
-        self::queries::tests_for(
-            self,
-            type_id,
-            &self.free_funcs_by_name,
-            &self.func_param_types,
-            &self.file_imports_by_local_name,
-        )
+        self::queries::tests_for(self, type_id, &self.func_param_types)
     }
 
     #[must_use]
@@ -322,6 +292,7 @@ mod tests {
             path: rel.into(),
             relative_path: rel.into(),
             module_path: ModulePath::new(module.iter().map(|s| (*s).to_string()).collect()),
+            implicit_scope_root: None,
             language: rust.id(),
             member_separator: rust.member_separator(),
             role: FileRole::Module,

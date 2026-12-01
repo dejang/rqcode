@@ -113,6 +113,7 @@ impl<'a> TypeScriptExtractor<'a> {
             path: self.tree.path().to_path_buf(),
             relative_path: self.tree.relative_path().to_path_buf(),
             module_path: self.module_path,
+            implicit_scope_root: None,
             language: self.tree.semantic_language_id(),
             member_separator: self.tree.language().member_separator(),
             role,

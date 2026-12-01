@@ -50,6 +50,7 @@ impl<'a> SurfaceChecker<'a> {
         let surface = codebase.public_surface();
         for (file_idx, file) in codebase.files().iter().enumerate() {
             let file_id = FileId(file_idx);
+            let lang = file.language;
             let is_test_file = file.is_test_file();
             for import in &file.imports {
                 if !is_test_file && !import.in_test_module {
@@ -64,12 +65,12 @@ impl<'a> SurfaceChecker<'a> {
 
                 let target_func = match import.kind {
                     ImportKind::Named => {
-                        let funcs = self
-                            .index
-                            .prod_free_in_mod(target_mod, import.symbol.as_str());
+                        let funcs =
+                            self.index
+                                .prod_free_in_mod(lang, target_mod, import.symbol.as_str());
                         (funcs.len() == 1).then(|| funcs[0])
                     }
-                    ImportKind::Default => self.index.prod_default_func_in_mod(target_mod),
+                    ImportKind::Default => self.index.prod_default_func_in_mod(lang, target_mod),
                     ImportKind::Wildcard | ImportKind::Namespace => None,
                 };
                 if let Some(func_id) = target_func {
@@ -98,10 +99,11 @@ impl<'a> SurfaceChecker<'a> {
                 }
 
                 let target_ty = match import.kind {
-                    ImportKind::Named => self
-                        .index
-                        .prod_type_in_mod(target_mod, import.symbol.as_str()),
-                    ImportKind::Default => self.index.prod_default_type_in_mod(target_mod),
+                    ImportKind::Named => {
+                        self.index
+                            .prod_type_in_mod(lang, target_mod, import.symbol.as_str())
+                    }
+                    ImportKind::Default => self.index.prod_default_type_in_mod(lang, target_mod),
                     ImportKind::Wildcard | ImportKind::Namespace => None,
                 };
                 if let Some(ty_id) = target_ty {

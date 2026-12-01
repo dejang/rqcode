@@ -307,7 +307,7 @@ fn collect_top_level_dynamic_imports_into(
 #[cfg(test)]
 mod tests {
     use crate::ast::item::{CallKind, CallReceiver, TypeRef};
-    use crate::ast::{FileRole, SyntaxTree};
+    use crate::ast::{FileRole, ModulePath, SyntaxTree};
     use crate::lang::LanguageFrontend;
     use crate::lang::typescript::{
         TypeScriptConventions, TypeScriptFrontend, tsx_language_spec, typescript_language_spec,
@@ -330,7 +330,12 @@ export async function loadSettings() {
         assert!(func.calls.iter().any(|c| {
             c.kind == CallKind::Scoped
                 && c.callee == "default"
-                && c.receiver == Some(CallReceiver::Named("src::pages::Settings".into()))
+                && c.receiver
+                    == Some(CallReceiver::Module(ModulePath::new(vec![
+                        "src".into(),
+                        "pages".into(),
+                        "Settings".into(),
+                    ])))
         }));
     }
 

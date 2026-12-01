@@ -2,9 +2,9 @@ use super::TsNode;
 use super::conventions::TypeScriptConventions;
 use super::props::PropShapeMap;
 use super::syntax;
-use crate::ast::item::{CallReceiver, FieldAccess, LocalBinding, TypeRef};
+use crate::ast::item::{CallKind, CallReceiver, FieldAccess, LocalBinding, TypeRef};
 use crate::ast::{ModulePath, SyntaxTree};
-use crate::lang::common::{self, BodyAccumulator, is_comment_kind};
+use crate::lang::common::{self, BodyAccumulator, ExprOrigin, is_comment_kind};
 use std::collections::HashMap;
 
 /// Target receiver metadata for destructured object-pattern field reads.
@@ -22,6 +22,106 @@ pub(super) struct TsBodyContext<'a, 'b> {
     namespace_imports: &'b HashMap<String, ModulePath>,
     conventions: &'a TypeScriptConventions,
     prop_shapes: &'b PropShapeMap,
+}
+
+pub(super) fn infer_expr_origin(
+    node: &TsNode<'_>,
+    namespace_imports: &HashMap<String, ModulePath>,
+) -> ExprOrigin {
+    match node.kind().as_ref() {
+        "parenthesized_expression"
+        | "await_expression"
+        | "non_null_expression"
+        | "satisfies_expression" => node
+            .children()
+            .find(TsNode::is_named)
+            .map_or_else(ExprOrigin::default, |c| {
+                infer_expr_origin(&c, namespace_imports)
+            }),
+        "as_expression" => {
+            let mut named = node.children().filter(TsNode::is_named);
+            let expr = named.next();
+            let ty = named.next().and_then(|t| syntax::extract_type_ref(&t));
+            if ty.is_some() {
+                ExprOrigin::of_type(ty)
+            } else {
+                expr.map_or_else(ExprOrigin::default, |e| {
+                    infer_expr_origin(&e, namespace_imports)
+                })
+            }
+        }
+        "new_expression" => ExprOrigin::of_type(
+            node.field("constructor")
+                .and_then(|c| extract_ctor_type_ref(&c)),
+        ),
+        "call_expression" => {
+            let Some(func_node) = node.field("function") else {
+                return ExprOrigin::default();
+            };
+            match func_node.kind().as_ref() {
+                "identifier" => {
+                    ExprOrigin::of_call(None, func_node.text().into_owned(), CallKind::Free)
+                }
+                "member_expression" => {
+                    let Some(obj) = func_node.field("object") else {
+                        return ExprOrigin::default();
+                    };
+                    let callee = func_node
+                        .field("property")
+                        .map(|p| p.text().into_owned())
+                        .unwrap_or_default();
+                    if obj.kind() == "identifier" {
+                        let obj_text = obj.text();
+                        if obj_text
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_uppercase())
+                        {
+                            return ExprOrigin::of_type(Some(TypeRef::Named(
+                                obj_text.into_owned(),
+                            )));
+                        }
+                        if !callee.is_empty() {
+                            return match namespace_imports.get(obj_text.as_ref()) {
+                                Some(mod_path) => ExprOrigin::of_call(
+                                    Some(CallReceiver::Module(mod_path.clone())),
+                                    callee,
+                                    CallKind::Scoped,
+                                ),
+                                None => ExprOrigin::of_call(
+                                    Some(CallReceiver::Named(obj_text.into_owned())),
+                                    callee,
+                                    CallKind::Method,
+                                ),
+                            };
+                        }
+                        return ExprOrigin::default();
+                    }
+                    if obj.kind() == "this" && !callee.is_empty() {
+                        return ExprOrigin::of_call(
+                            Some(CallReceiver::SelfInstance),
+                            callee,
+                            CallKind::Method,
+                        );
+                    }
+                    if obj.kind() == "member_expression"
+                        && let Some(prop) = obj.field("property")
+                        && prop
+                            .text()
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_uppercase())
+                        && let Some(ty) = extract_ctor_type_ref(&obj)
+                    {
+                        return ExprOrigin::of_type(Some(ty));
+                    }
+                    ExprOrigin::default()
+                }
+                _ => ExprOrigin::default(),
+            }
+        }
+        _ => ExprOrigin::default(),
+    }
 }
 
 impl<'a, 'b> TsBodyContext<'a, 'b> {
@@ -59,94 +159,6 @@ impl<'a, 'b> TsBodyContext<'a, 'b> {
 
     pub(super) fn prop_shapes(&self) -> &'b PropShapeMap {
         self.prop_shapes
-    }
-
-    pub(super) fn infer_expr_origin(
-        &self,
-        node: &TsNode<'_>,
-    ) -> (Option<TypeRef>, Option<CallReceiver>, Option<String>) {
-        match node.kind().as_ref() {
-            "parenthesized_expression"
-            | "await_expression"
-            | "non_null_expression"
-            | "satisfies_expression" => node
-                .children()
-                .find(TsNode::is_named)
-                .map_or((None, None, None), |c| self.infer_expr_origin(&c)),
-            "as_expression" => {
-                let mut named = node.children().filter(TsNode::is_named);
-                let expr = named.next();
-                let ty = named.next().and_then(|t| syntax::extract_type_ref(&t));
-                if ty.is_some() {
-                    (ty, None, None)
-                } else {
-                    expr.map_or((None, None, None), |e| self.infer_expr_origin(&e))
-                }
-            }
-            "new_expression" => {
-                let ty = node
-                    .field("constructor")
-                    .and_then(|c| extract_ctor_type_ref(&c));
-                (ty, None, None)
-            }
-            "call_expression" => {
-                let Some(func_node) = node.field("function") else {
-                    return (None, None, None);
-                };
-                match func_node.kind().as_ref() {
-                    "identifier" => (None, None, Some(func_node.text().into_owned())),
-                    "member_expression" => {
-                        let Some(obj) = func_node.field("object") else {
-                            return (None, None, None);
-                        };
-                        let callee = func_node
-                            .field("property")
-                            .map(|p| p.text().into_owned())
-                            .unwrap_or_default();
-                        if obj.kind() == "identifier" {
-                            let obj_text = obj.text();
-                            if obj_text
-                                .chars()
-                                .next()
-                                .is_some_and(|c| c.is_ascii_uppercase())
-                            {
-                                return (Some(TypeRef::Named(obj_text.into_owned())), None, None);
-                            }
-                            if !callee.is_empty()
-                                && self.namespace_imports.contains_key(obj_text.as_ref())
-                            {
-                                return (None, None, Some(callee));
-                            }
-                            if !callee.is_empty() {
-                                return (
-                                    None,
-                                    Some(CallReceiver::Named(obj_text.into_owned())),
-                                    Some(callee),
-                                );
-                            }
-                            return (None, None, None);
-                        }
-                        if obj.kind() == "this" && !callee.is_empty() {
-                            return (None, Some(CallReceiver::SelfInstance), Some(callee));
-                        }
-                        if obj.kind() == "member_expression"
-                            && let Some(prop) = obj.field("property")
-                            && prop
-                                .text()
-                                .chars()
-                                .next()
-                                .is_some_and(|c| c.is_ascii_uppercase())
-                            && let Some(ty) = extract_ctor_type_ref(&obj)
-                        {
-                            return (Some(ty), None, None);
-                        }
-                        (None, None, None)
-                    }
-                    _ => (None, None, None),
-                }
-            }
-            _ => (None, None, None),
-        }
     }
 
     pub(super) fn extract_expr_receiver(&self, node: &TsNode<'_>) -> Option<CallReceiver> {
@@ -187,7 +199,7 @@ impl<'a, 'b> TsBodyContext<'a, 'b> {
                 let base = self.extract_expr_receiver(&cur)?;
                 Some(CallReceiver::field_path(base, fields))
             }
-            _ => match self.infer_expr_origin(&unwrapped).0 {
+            _ => match infer_expr_origin(&unwrapped, self.namespace_imports).into_type() {
                 Some(TypeRef::SelfType) => Some(CallReceiver::SelfType),
                 Some(TypeRef::Named(name)) => Some(CallReceiver::Named(name)),
                 None => None,
@@ -244,14 +256,14 @@ impl<'a, 'b> TsBodyContext<'a, 'b> {
                         args.children()
                             .find(|c| c.is_named() && !is_comment_kind(c.kind().as_ref()))
                     })
-                    .and_then(|first_arg| self.infer_expr_origin(&first_arg).0)
+                    .and_then(|first_arg| {
+                        infer_expr_origin(&first_arg, self.namespace_imports).into_type()
+                    })
             })?;
-        Some(LocalBinding {
-            name: first_elem.text().into_owned(),
-            type_name: Some(type_name),
-            init_receiver: None,
-            init_callee: None,
-        })
+        Some(LocalBinding::typed(
+            first_elem.text().into_owned(),
+            Some(type_name),
+        ))
     }
 
     pub(super) fn collect_object_pattern_reads(

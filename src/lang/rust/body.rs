@@ -12,13 +12,14 @@ use crate::lang::common::{self, AccessMode, BodyAccumulator, BodyMetadataWalker,
 
 pub(super) use crate::lang::common::ExtractedBody;
 
-pub(super) struct BodyWalker<'a> {
+pub(super) struct BodyWalker<'a, 'b> {
     tree: &'a SyntaxTree,
+    scope: syntax::RustModuleScope<'b>,
     fn_nesting_depth: usize,
     acc: BodyAccumulator,
 }
 
-impl<'a> BodyMetadataWalker<'a> for BodyWalker<'a> {
+impl<'a> BodyMetadataWalker<'a> for BodyWalker<'a, '_> {
     fn walk_body(&mut self, body: &TsNode<'a>) {
         self.walk(body, AccessMode::Read);
     }
@@ -28,10 +29,11 @@ impl<'a> BodyMetadataWalker<'a> for BodyWalker<'a> {
     }
 }
 
-impl<'a> BodyWalker<'a> {
-    pub(super) fn new(tree: &'a SyntaxTree) -> Self {
+impl<'a, 'b> BodyWalker<'a, 'b> {
+    pub(super) fn new(tree: &'a SyntaxTree, scope: syntax::RustModuleScope<'b>) -> Self {
         Self {
             tree,
+            scope,
             fn_nesting_depth: 0,
             acc: BodyAccumulator::default(),
         }
@@ -81,7 +83,7 @@ impl<'a> BodyWalker<'a> {
                 };
                 let fallback_ty = node
                     .field("value")
-                    .and_then(|v| expr::infer_expr_origin(&v).0);
+                    .and_then(|v| expr::infer_expr_origin(&v, &self.scope).into_type());
                 if let Some((raw_value, recorded)) =
                     self.acc
                         .record_ident_field_access(self.tree, node, spec, mode, fallback_ty)
@@ -171,28 +173,34 @@ impl<'a> BodyWalker<'a> {
     }
 
     fn record_scoped_ident(&mut self, node: &TsNode<'a>) {
-        if let Some(name) = node.field("name") {
-            self.acc.push_scoped_ident_ref(name.text().into_owned());
-        }
         self.record_scoped_domain_symbol(node);
-        if let Some((prefix, sym)) = syntax::split_scoped_path(node)
-            && prefix.len() >= 2
-            && prefix[0] == "std"
-            && match prefix[1].as_str() {
-                "fs" | "process" | "env" => true,
-                "net" => !matches!(
-                    sym.as_str(),
-                    "IpAddr"
-                        | "Ipv4Addr"
-                        | "Ipv6Addr"
-                        | "SocketAddr"
-                        | "SocketAddrV4"
-                        | "SocketAddrV6"
-                ),
-                _ => false,
+        if let Some((prefix, sym)) = syntax::split_scoped_path(node) {
+            let resolved = expr::resolve_scoped_prefix(&prefix, &self.scope);
+            if resolved.is_empty() {
+                self.acc.push_scoped_ident_ref(sym.clone());
+            } else {
+                self.acc.push_scoped_ident_ref(format!("{resolved}::{sym}"));
             }
-        {
-            self.acc.coupling_mut().mark_ambient_io();
+            if prefix.len() >= 2
+                && prefix[0] == "std"
+                && match prefix[1].as_str() {
+                    "fs" | "process" | "env" => true,
+                    "net" => !matches!(
+                        sym.as_str(),
+                        "IpAddr"
+                            | "Ipv4Addr"
+                            | "Ipv6Addr"
+                            | "SocketAddr"
+                            | "SocketAddrV4"
+                            | "SocketAddrV6"
+                    ),
+                    _ => false,
+                }
+            {
+                self.acc.coupling_mut().mark_ambient_io();
+            }
+        } else if let Some(name) = node.field("name") {
+            self.acc.push_scoped_ident_ref(name.text().into_owned());
         }
     }
 
@@ -219,8 +227,8 @@ impl<'a> BodyWalker<'a> {
                 &tt,
                 self.fn_nesting_depth == 0,
             );
-            let fragment =
-                MacroTokenScanner::new(self.tree, in_assert).scan_token_tree(macro_base, &tt);
+            let fragment = MacroTokenScanner::new(self.tree, self.scope, in_assert)
+                .scan_token_tree(macro_base, &tt);
             self.acc.extend_macro_data(fragment);
         }
     }
@@ -264,7 +272,9 @@ impl<'a> BodyWalker<'a> {
         if ty_name.is_empty() {
             return;
         }
-        let ty_ref = syntax::rust_type_ref(ty_name);
+        let ty_ref = self
+            .scope
+            .normalize_type_ref(syntax::rust_type_ref(ty_name));
         self.acc.push_constructed_type(ty_ref.clone());
 
         let Some(body) = node.field("body") else {
@@ -303,7 +313,9 @@ impl<'a> BodyWalker<'a> {
         if ty_name.is_empty() {
             return;
         }
-        let ty_ref = syntax::rust_type_ref(ty_name);
+        let ty_ref = self
+            .scope
+            .normalize_type_ref(syntax::rust_type_ref(ty_name));
         for child in node.children() {
             if child.kind() != "field_pattern"
                 || child
@@ -346,7 +358,9 @@ impl<'a> BodyWalker<'a> {
         if ty_name.is_empty() {
             return;
         }
-        let ty_ref = syntax::rust_type_ref(ty_name);
+        let ty_ref = self
+            .scope
+            .normalize_type_ref(syntax::rust_type_ref(ty_name));
         let mut idx = 0usize;
         for child in node.children() {
             if child.kind() == "remaining_field_pattern" {
@@ -381,29 +395,22 @@ impl<'a> BodyWalker<'a> {
             return;
         };
 
-        let annotated_type = node
+        if let Some(annotated) = node
             .field("type")
-            .and_then(|t| syntax::extract_base_type(&t).0);
-        if annotated_type.is_some() {
-            self.acc.push_local_binding(LocalBinding {
+            .and_then(|t| syntax::extract_base_type(&t).0)
+        {
+            self.acc.push_local_binding(LocalBinding::typed(
                 name,
-                type_name: annotated_type,
-                init_receiver: None,
-                init_callee: None,
-            });
+                Some(self.scope.normalize_type_ref(annotated)),
+            ));
             return;
         }
 
-        if let Some(val) = node.field("value") {
-            let (type_name, init_receiver, init_callee) = expr::infer_expr_origin(&val);
-            if type_name.is_some() || init_callee.is_some() {
-                self.acc.push_local_binding(LocalBinding {
-                    name,
-                    type_name,
-                    init_receiver,
-                    init_callee,
-                });
-            }
+        if let Some(binding) = node
+            .field("value")
+            .and_then(|v| expr::infer_expr_origin(&v, &self.scope).into_local_binding(name))
+        {
+            self.acc.push_local_binding(binding);
         }
     }
 
@@ -425,7 +432,7 @@ impl<'a> BodyWalker<'a> {
             .map(|args| {
                 args.children()
                     .filter(TsNode::is_named)
-                    .map(|arg| expr::extract_expr_receiver(&arg))
+                    .map(|arg| expr::extract_expr_receiver(&arg, &self.scope))
                     .collect()
             })
             .unwrap_or_default();
@@ -447,7 +454,7 @@ impl<'a> BodyWalker<'a> {
                     .map(|f| f.text().into_owned())
                     .unwrap_or_default();
                 let receiver = func_node.field("value").map(|v| {
-                    expr::extract_expr_receiver(&v)
+                    expr::extract_expr_receiver(&v, &self.scope)
                         .unwrap_or_else(|| CallReceiver::Named(v.text().into_owned()))
                 });
                 if !callee.is_empty() {
@@ -475,7 +482,7 @@ impl<'a> BodyWalker<'a> {
         let Some((prefix, callee)) = syntax::split_scoped_path(func_node) else {
             return;
         };
-        if prefix.len() == 1 && matches!(prefix[0].as_str(), "super" | "self") {
+        if expr::is_same_module_prefix(&prefix, self.scope.inline_depth()) {
             self.acc.push_call(CallSite {
                 kind: CallKind::SameModule,
                 callee,
@@ -486,17 +493,12 @@ impl<'a> BodyWalker<'a> {
             });
             return;
         }
-        let normalized: Vec<&str> = prefix
-            .iter()
-            .map(String::as_str)
-            .filter(|&s| s != "self" && s != "super")
-            .collect();
-        let ty_path = normalized.join("::");
-        if let Some(&maybe_type) = normalized.last()
-            && maybe_type
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_ascii_uppercase())
+        let ty_path = expr::resolve_scoped_prefix(&prefix, &self.scope);
+        if ty_path
+            .rsplit("::")
+            .next()
+            .and_then(|s| s.chars().next())
+            .is_some_and(|c| c.is_ascii_uppercase())
         {
             self.acc
                 .push_constructed_type(syntax::rust_type_ref(ty_path.as_str()));

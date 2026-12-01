@@ -1,8 +1,14 @@
 use super::model::{FileId, IndexedFunc, IndexedType, TypeId};
 use super::surface::{BarrelBoundary, EffectiveVisibility, PublicSurface, SurfaceData};
-use crate::ast::item::{ExportOrigin, ImportDecl, ImportKind, Visibility};
+use crate::ast::item::{ExportOrigin, ImportDecl, ImportKind, ModuleDecl, Visibility};
 use crate::ast::{FileAst, FileRole, LanguageId, ModulePath};
 use std::collections::{HashMap, HashSet, VecDeque};
+
+fn decl_target_module(parent: &ModulePath, decl: &ModuleDecl) -> ModulePath {
+    decl.resolved_module
+        .clone()
+        .unwrap_or_else(|| parent.push(&decl.name))
+}
 
 struct ReexportClosure {
     wildcard_modules: HashSet<ModulePath>,
@@ -70,7 +76,7 @@ impl ExpansionState {
 
     fn expand_file_exports(&mut self, file: &FileAst, requested_sym: Option<&str>) {
         for exp in &file.exports {
-            if exp.visibility != Visibility::Public || exp.origin == ExportOrigin::DirectExternal {
+            if exp.visibility != Visibility::Public || exp.origin.is_external_or_unresolved() {
                 continue;
             }
             if let Some(req) = requested_sym {
@@ -138,6 +144,7 @@ pub(super) struct SurfaceBuilder<'a> {
     functions: &'a [IndexedFunc],
     is_binary_only_package: bool,
     files_by_mod: HashMap<&'a ModulePath, Vec<&'a FileAst>>,
+    mod_decls_by_mod: HashMap<&'a ModulePath, HashMap<&'a str, ModulePath>>,
     binary_entry_files: HashSet<FileId>,
     lib_root_languages: HashSet<LanguageId>,
     bin_entry_languages: HashSet<LanguageId>,
@@ -151,6 +158,8 @@ impl<'a> SurfaceBuilder<'a> {
         is_binary_only_package: bool,
     ) -> Self {
         let mut files_by_mod: HashMap<&'a ModulePath, Vec<&'a FileAst>> = HashMap::new();
+        let mut mod_decls_by_mod: HashMap<&'a ModulePath, HashMap<&'a str, ModulePath>> =
+            HashMap::new();
         let mut binary_entry_files = HashSet::new();
         let mut lib_root_languages = HashSet::new();
         let mut bin_entry_languages = HashSet::new();
@@ -174,6 +183,14 @@ impl<'a> SurfaceBuilder<'a> {
                 .entry(&file.module_path)
                 .or_default()
                 .push(file);
+            if !file.module_decls.is_empty() {
+                let by_name = mod_decls_by_mod.entry(&file.module_path).or_default();
+                for decl in &file.module_decls {
+                    by_name
+                        .entry(decl.name.as_str())
+                        .or_insert_with(|| decl_target_module(&file.module_path, decl));
+                }
+            }
         }
 
         Self {
@@ -182,6 +199,7 @@ impl<'a> SurfaceBuilder<'a> {
             functions,
             is_binary_only_package,
             files_by_mod,
+            mod_decls_by_mod,
             binary_entry_files,
             lib_root_languages,
             bin_entry_languages,
@@ -272,7 +290,7 @@ impl<'a> SurfaceBuilder<'a> {
                     languages.insert(file.language);
                 }
                 for decl in &file.module_decls {
-                    let child = mod_path.push(&decl.name);
+                    let child = decl_target_module(&mod_path, decl);
                     if all_lib_modules.insert(child.clone()) {
                         queue.push_back(child);
                     }
@@ -289,7 +307,7 @@ impl<'a> SurfaceBuilder<'a> {
         for file in mod_files {
             for decl in &file.module_decls {
                 if decl.visibility == Visibility::Public {
-                    state.push_public_module(&mod_path.push(&decl.name));
+                    state.push_public_module(&decl_target_module(mod_path, decl));
                 }
             }
         }
@@ -322,7 +340,12 @@ impl<'a> SurfaceBuilder<'a> {
                 }
             }
             while let Some((mod_path, sym)) = exp_state.symbol_queue.pop_front() {
-                let child_mod = mod_path.push(&sym);
+                let child_mod = self
+                    .mod_decls_by_mod
+                    .get(&mod_path)
+                    .and_then(|by_name| by_name.get(sym.as_str()))
+                    .cloned()
+                    .unwrap_or_else(|| mod_path.push(&sym));
                 if self.files_by_mod.contains_key(&child_mod) {
                     exp_state.push_public_module(&child_mod);
                 }
@@ -356,7 +379,7 @@ impl<'a> SurfaceBuilder<'a> {
         for &bin_fid in &self.binary_entry_files {
             let file = &self.files[bin_fid.0];
             for decl in &file.module_decls {
-                let child = file.module_path.push(&decl.name);
+                let child = decl_target_module(&file.module_path, decl);
                 if !all_lib_modules.contains(&child) && bin_only.insert(child.clone()) {
                     queue.push_back(child);
                 }
@@ -368,7 +391,7 @@ impl<'a> SurfaceBuilder<'a> {
             };
             for file in mod_files {
                 for decl in &file.module_decls {
-                    let child = mod_path.push(&decl.name);
+                    let child = decl_target_module(&mod_path, decl);
                     if !all_lib_modules.contains(&child) && bin_only.insert(child.clone()) {
                         queue.push_back(child);
                     }

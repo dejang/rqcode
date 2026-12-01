@@ -6,8 +6,8 @@ pub mod similarity;
 pub use self::language::{CommentStyle, LanguageGrammar, LanguageId, LanguageSpec};
 
 use crate::ast::item::{
-    ExportDecl, FunctionDecl, ImportDecl, InterfaceImpl, ModuleDecl, ModuleMock, Suppression,
-    TestHookSite, TypeDecl,
+    CallKind, CallReceiver, ExportDecl, FunctionDecl, ImportDecl, InterfaceImpl, ModuleDecl,
+    ModuleMock, Suppression, TestHookSite, TypeDecl, TypeRef,
 };
 use crate::diagnostic::Span;
 use ast_grep_core::matcher::Pattern;
@@ -313,6 +313,9 @@ pub struct FileAst {
     pub path: PathBuf,
     pub relative_path: PathBuf,
     pub module_path: ModulePath,
+    /// Optional target/package root whose files share an implicit lexical scope without
+    /// explicit imports (for example, sibling source files within the same compilation target).
+    pub implicit_scope_root: Option<ModulePath>,
     pub language: LanguageId,
     pub member_separator: &'static str,
     pub role: FileRole,
@@ -373,6 +376,18 @@ impl<'a> WorkspaceFileMut<'a> {
         self.file.module_path = module_path;
     }
 
+    /// Update the implicit same-target lexical scope root during workspace resolution.
+    pub fn set_implicit_scope_root(&mut self, root: Option<ModulePath>) {
+        self.file.implicit_scope_root = root;
+    }
+
+    /// Visit every submodule declaration in this file mutably.
+    pub fn visit_module_decls_mut(&mut self, mut on_decl: impl FnMut(&mut ModuleDecl)) {
+        for decl in &mut self.file.module_decls {
+            on_decl(decl);
+        }
+    }
+
     /// Visit every import declaration in this file mutably.
     pub fn visit_imports_mut(&mut self, mut on_import: impl FnMut(&mut ImportDecl)) {
         for imp in &mut self.file.imports {
@@ -395,6 +410,94 @@ impl<'a> WorkspaceFileMut<'a> {
         for func in &mut self.file.functions {
             for mock in &mut func.coupling.module_mocks {
                 on_mock(mock);
+            }
+        }
+    }
+
+    /// Rewrite module-qualified receivers, scoped references, and type references across
+    /// functions, types, and interface implementations using this file's `member_separator`.
+    pub fn rewrite_qualified_paths(
+        &mut self,
+        rewrite_prefix: &impl Fn(&str, bool) -> Option<String>,
+    ) {
+        let sep = self.file.member_separator;
+        if sep.is_empty() {
+            return;
+        }
+        let rewrite_tail = |raw: &mut String, in_test: bool| {
+            if let Some((ns, sym)) = raw.rsplit_once(sep)
+                && let Some(next_ns) = rewrite_prefix(ns, in_test)
+            {
+                *raw = format!("{next_ns}{sep}{sym}");
+            }
+        };
+        for func in &mut self.file.functions {
+            let in_test = func.role.is_test_code();
+            if let Some(ref mut owner) = func.owner_type {
+                rewrite_tail(owner, in_test);
+            }
+            for call in &mut func.calls {
+                if call.kind == CallKind::Scoped
+                    && let Some(CallReceiver::Named(raw)) = &mut call.receiver
+                    && let Some(next) = rewrite_prefix(raw, in_test)
+                {
+                    *raw = next;
+                }
+            }
+            for binding in &mut func.local_bindings {
+                if let Some(CallReceiver::Named(raw)) = &mut binding.init_receiver
+                    && raw.contains(sep)
+                    && let Some(next) = rewrite_prefix(raw, in_test)
+                {
+                    *raw = next;
+                }
+            }
+            for ident in &mut func.scoped_ident_refs {
+                rewrite_tail(ident, in_test);
+            }
+            let type_refs = func
+                .params
+                .iter_mut()
+                .filter_map(|p| p.type_name.as_mut())
+                .chain(func.return_type.as_mut())
+                .chain(func.interface_name.as_mut())
+                .chain(&mut func.constructed_types)
+                .chain(func.field_inits.iter_mut().map(|fi| &mut fi.type_name))
+                .chain(
+                    func.field_accesses
+                        .iter_mut()
+                        .filter_map(|fa| fa.receiver_type.as_mut()),
+                )
+                .chain(
+                    func.local_bindings
+                        .iter_mut()
+                        .filter_map(|b| b.type_name.as_mut()),
+                );
+            for ty in type_refs {
+                if let TypeRef::Named(raw) = ty {
+                    rewrite_tail(raw, in_test);
+                }
+            }
+        }
+        for ty in &mut self.file.types {
+            let in_test = ty.in_test_module;
+            for tref in ty
+                .fields
+                .iter_mut()
+                .filter_map(|f| f.type_name.as_mut())
+                .chain(&mut ty.base_types)
+            {
+                if let TypeRef::Named(raw) = tref {
+                    rewrite_tail(raw, in_test);
+                }
+            }
+        }
+        for imp in &mut self.file.interface_impls {
+            let in_test = imp.in_test_module;
+            for tref in [&mut imp.interface_name, &mut imp.target_type] {
+                if let TypeRef::Named(raw) = tref {
+                    rewrite_tail(raw, in_test);
+                }
             }
         }
     }

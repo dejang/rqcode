@@ -1,316 +1,465 @@
 use super::model::{FileId, IndexedType, TypeId};
-use crate::ast::item::{ExportDecl, ExportOrigin, ImportDecl, ImportKind, TypeRef};
-use crate::ast::{FileAst, ModulePath, QualifiedPath};
-use std::collections::{BTreeMap, HashMap};
+use crate::ast::item::{
+    ExportDecl, ImportDecl, ImportKind, ImportOrigin, ImportTargetScope, TypeRef, Visibility,
+};
+use crate::ast::{FileAst, LanguageId, ModulePath, QualifiedPath};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// Lexical context for resolving a type reference inside a file.
+#[derive(Clone, Copy)]
+pub(super) struct TypeLookupCtx<'a> {
+    pub(super) file_id: FileId,
+    pub(super) module_path: &'a ModulePath,
+    pub(super) in_test: bool,
+}
+
+type ModExportMap<'a> = HashMap<LanguageId, BTreeMap<&'a ModulePath, Vec<&'a ExportDecl>>>;
+type ModImportMap<'a> =
+    HashMap<(LanguageId, &'a ModulePath), HashMap<&'a str, Vec<&'a ImportDecl>>>;
+
+fn resolve_unique<'a, T: Eq>(
+    imps: &[&'a ImportDecl],
+    mut f: impl FnMut(&'a ImportDecl) -> Option<T>,
+) -> Option<T> {
+    let first = f(*imps.first()?)?;
+    imps[1..]
+        .iter()
+        .all(|&imp| f(imp).as_ref() == Some(&first))
+        .then_some(first)
+}
+
+#[derive(Default)]
+struct TypeLayer<'a> {
+    by_file: HashMap<(FileId, &'a ModulePath, &'a str), TypeId>,
+    by_mod: HashMap<(LanguageId, &'a ModulePath, &'a str), TypeId>,
+    modules: HashSet<(LanguageId, &'a ModulePath)>,
+    imports_by_file: Vec<HashMap<&'a str, Vec<&'a ImportDecl>>>,
+    wildcards_by_file: Vec<Vec<&'a ImportDecl>>,
+    exports_by_mod: ModExportMap<'a>,
+    default_by_mod: BTreeMap<(LanguageId, &'a ModulePath), TypeId>,
+}
 
 /// Pre-indexed lookup table for resolving type references across files, imports, and re-exports.
 pub(super) struct TypeResolver<'a> {
     files: &'a [FileAst],
     types: &'a [IndexedType],
-    types_by_name: HashMap<&'a str, Vec<TypeId>>,
-    types_by_mod_name: HashMap<(&'a ModulePath, &'a str), TypeId>,
-    imports_by_file: Vec<HashMap<&'a str, &'a ImportDecl>>,
-    imports_by_module: HashMap<&'a ModulePath, HashMap<&'a str, &'a ImportDecl>>,
-    wildcard_imports_by_file: Vec<Vec<&'a ImportDecl>>,
-    exports_by_module: BTreeMap<&'a ModulePath, Vec<&'a ExportDecl>>,
-    default_type_by_module: BTreeMap<&'a ModulePath, TypeId>,
+    types_by_lang_name: HashMap<(LanguageId, &'a str), Vec<TypeId>>,
+    imports_by_module: ModImportMap<'a>,
+    prod: TypeLayer<'a>,
+    test: TypeLayer<'a>,
 }
 
 impl<'a> TypeResolver<'a> {
     pub(super) fn new(files: &'a [FileAst], types: &'a [IndexedType]) -> Self {
-        let mut types_by_name: HashMap<&'a str, Vec<TypeId>> = HashMap::new();
-        let mut types_by_mod_name: HashMap<(&'a ModulePath, &'a str), TypeId> = HashMap::new();
-        let mut default_type_by_module: BTreeMap<&'a ModulePath, TypeId> = BTreeMap::new();
-        let mut single_non_test_by_mod: HashMap<&'a ModulePath, Option<TypeId>> = HashMap::new();
+        let mut types_by_lang_name: HashMap<(LanguageId, &'a str), Vec<TypeId>> = HashMap::new();
+        let mut imports_by_module: ModImportMap<'a> = HashMap::new();
+        let (mut prod, mut test) = (TypeLayer::default(), TypeLayer::default());
+        let mut single_prod_by_mod: HashMap<(LanguageId, &'a ModulePath), Option<TypeId>> =
+            HashMap::new();
 
         for ty in types {
-            let is_test = ty.decl.in_test_module || files[ty.file_id.0].is_test_file();
-            types_by_name
-                .entry(ty.decl.name.as_str())
+            let file = &files[ty.file_id.0];
+            let (lang, name) = (file.language, ty.decl.name.as_str());
+            let is_test = ty.decl.in_test_module || file.is_test_file();
+            types_by_lang_name
+                .entry((lang, name))
                 .or_default()
                 .push(ty.id);
-            if is_test {
-                types_by_mod_name
-                    .entry((&ty.module_path, ty.decl.name.as_str()))
-                    .or_insert(ty.id);
-            } else {
-                types_by_mod_name.insert((&ty.module_path, ty.decl.name.as_str()), ty.id);
-                if ty.decl.export_binding.is_default() {
-                    default_type_by_module.insert(&ty.module_path, ty.id);
-                }
-                single_non_test_by_mod
-                    .entry(&ty.module_path)
+            let layer = if is_test { &mut test } else { &mut prod };
+            layer.modules.insert((lang, &ty.module_path));
+            layer
+                .by_file
+                .insert((ty.file_id, &ty.module_path, name), ty.id);
+            layer.by_mod.insert((lang, &ty.module_path, name), ty.id);
+            if ty.decl.export_binding.is_default() {
+                layer.default_by_mod.insert((lang, &ty.module_path), ty.id);
+            }
+            if !is_test {
+                single_prod_by_mod
+                    .entry((lang, &ty.module_path))
                     .and_modify(|slot| *slot = None)
                     .or_insert(Some(ty.id));
             }
         }
-        for candidates in types_by_name.values_mut() {
-            candidates.sort_by_key(|tid| {
-                let ty = &types[tid.0];
-                ty.decl.in_test_module || files[ty.file_id.0].is_test_file()
-            });
-        }
-        for (mod_path, maybe_tid) in single_non_test_by_mod {
+        for (mod_key, maybe_tid) in single_prod_by_mod {
             if let Some(tid) = maybe_tid {
-                default_type_by_module.entry(mod_path).or_insert(tid);
+                prod.default_by_mod.entry(mod_key).or_insert(tid);
             }
         }
 
-        let (imports_by_file, wildcard_imports_by_file): (Vec<_>, Vec<_>) = files
-            .iter()
-            .map(|f| {
-                let named = f
-                    .imports
-                    .iter()
-                    .filter(|i| i.kind != ImportKind::Wildcard)
-                    .map(|i| (i.local_name(), i))
-                    .collect();
-                let wildcards = f
-                    .imports
-                    .iter()
-                    .filter(|i| i.kind == ImportKind::Wildcard)
-                    .collect();
-                (named, wildcards)
-            })
-            .unzip();
-
-        let mut exports_by_module: BTreeMap<&'a ModulePath, Vec<&'a ExportDecl>> = BTreeMap::new();
-        let mut imports_by_module: HashMap<&'a ModulePath, HashMap<&'a str, &'a ImportDecl>> =
-            HashMap::new();
         for file in files {
-            if file.is_test_file() {
-                continue;
-            }
-            if !file.exports.is_empty() {
-                exports_by_module
-                    .entry(&file.module_path)
-                    .or_default()
-                    .extend(
-                        file.exports
-                            .iter()
-                            .filter(|e| e.origin != ExportOrigin::DirectExternal),
-                    );
-            }
-            if !file.imports.is_empty() {
-                let mod_imports = imports_by_module.entry(&file.module_path).or_default();
-                for imp in &file.imports {
-                    if !imp.in_test_module && imp.kind != ImportKind::Wildcard {
-                        mod_imports.insert(imp.local_name(), imp);
+            let (is_test_file, lang) = (file.is_test_file(), file.language);
+            let file_layer = if is_test_file { &mut test } else { &mut prod };
+            file_layer.modules.insert((lang, &file.module_path));
+            let mut prod_named: HashMap<&'a str, Vec<&'a ImportDecl>> = HashMap::new();
+            let mut test_named: HashMap<&'a str, Vec<&'a ImportDecl>> = HashMap::new();
+            let (mut prod_wild, mut test_wild) = (Vec::new(), Vec::new());
+            for imp in &file.imports {
+                let is_test_imp = imp.in_test_module || is_test_file;
+                if imp.kind == ImportKind::Wildcard {
+                    if is_test_imp {
+                        test_wild.push(imp);
+                    } else {
+                        prod_wild.push(imp);
                     }
+                } else if is_test_imp {
+                    test_named.entry(imp.local_name()).or_default().push(imp);
+                } else {
+                    let name = imp.local_name();
+                    prod_named.entry(name).or_default().push(imp);
+                    let by_mod = imports_by_module
+                        .entry((lang, &file.module_path))
+                        .or_default();
+                    by_mod.entry(name).or_default().push(imp);
                 }
             }
+            if !file.exports.is_empty() {
+                let exps = file
+                    .exports
+                    .iter()
+                    .filter(|e| !e.origin.is_external_or_unresolved());
+                let by_mod = file_layer.exports_by_mod.entry(lang).or_default();
+                by_mod.entry(&file.module_path).or_default().extend(exps);
+            }
+            prod.imports_by_file.push(prod_named);
+            test.imports_by_file.push(test_named);
+            prod.wildcards_by_file.push(prod_wild);
+            test.wildcards_by_file.push(test_wild);
         }
 
         Self {
             files,
             types,
-            types_by_name,
-            types_by_mod_name,
-            imports_by_file,
+            types_by_lang_name,
             imports_by_module,
-            wildcard_imports_by_file,
-            exports_by_module,
-            default_type_by_module,
+            prod,
+            test,
         }
     }
 
     pub(super) fn resolve_type_ref(
         &self,
-        file_id: FileId,
-        module_path: &ModulePath,
+        ctx: TypeLookupCtx<'_>,
         owner: Option<TypeId>,
         ty_ref: &TypeRef,
     ) -> Option<TypeId> {
         match ty_ref {
             TypeRef::SelfType => owner,
-            TypeRef::Named(name) => self.resolve(file_id, module_path, name),
+            TypeRef::Named(name) => self.resolve(ctx, name),
         }
     }
 
-    pub(super) fn resolve(
-        &self,
-        file_id: FileId,
-        module_path: &ModulePath,
-        raw_name: &str,
-    ) -> Option<TypeId> {
+    pub(super) fn resolve(&self, ctx: TypeLookupCtx<'_>, raw_name: &str) -> Option<TypeId> {
         let cleaned = raw_name.trim();
         if cleaned.is_empty() {
             return None;
         }
         if let Some(qualified) = QualifiedPath::parse(cleaned) {
-            return self.resolve_qualified(file_id, qualified);
+            return self.resolve_qualified(ctx, qualified);
         }
-        if let Some(tid) = self.resolve_in_module(module_path, cleaned, 0) {
+        let file = &self.files[ctx.file_id.0];
+        let key = (ctx.file_id, ctx.module_path, cleaned);
+
+        if ctx.in_test {
+            if let Some(&tid) = self.test.by_file.get(&key) {
+                return Some(tid);
+            }
+            if let Some(imports) = self.test.imports_by_file[ctx.file_id.0].get(cleaned) {
+                return resolve_unique(imports, |imp| self.resolve_import_at_depth(ctx, imp, 0));
+            }
+        }
+        if let Some(&tid) = self.prod.by_file.get(&key) {
             return Some(tid);
         }
-        if let Some(&import) = self.imports_by_file[file_id.0].get(cleaned)
-            && let Some(tid) = self.resolve_import_at_depth(import, 0)
+        if let Some(imports) = self.prod.imports_by_file[ctx.file_id.0].get(cleaned) {
+            return resolve_unique(imports, |imp| self.resolve_import_at_depth(ctx, imp, 0));
+        }
+        if !file.is_test_file()
+            && let Some(tid) = self.resolve_in_module(ctx, ctx.module_path, cleaned, 0)
         {
             return Some(tid);
         }
-        for import in &self.wildcard_imports_by_file[file_id.0] {
-            if let Some(resolved_mod) = import.resolved_module.as_ref()
-                && let Some(tid) = self.resolve_in_module(resolved_mod, cleaned, 0)
-            {
-                return Some(tid);
-            }
-        }
-        self.unique_type_by_name(cleaned)
-    }
-
-    fn unique_type_by_name(&self, name: &str) -> Option<TypeId> {
-        let candidates = self.types_by_name.get(name)?;
-        if candidates.len() == 1 {
-            return Some(candidates[0]);
-        }
-        let mut prod_match = None;
-        for &tid in candidates {
-            let ty = &self.types[tid.0];
-            if ty.decl.in_test_module || self.files[ty.file_id.0].is_test_file() {
-                continue;
-            }
-            if prod_match.is_some() {
-                return None;
-            }
-            prod_match = Some(tid);
-        }
-        prod_match
-    }
-
-    fn resolve_qualified(&self, file_id: FileId, qualified: QualifiedPath<'_>) -> Option<TypeId> {
-        let mut prefix_segs = qualified.prefix().split("::");
-        if let Some(first) = prefix_segs.next()
-            && let Some(&import) = self.imports_by_file[file_id.0].get(first)
+        if let Some(ref root) = file.implicit_scope_root
+            && let Some(tid) = self.resolve_in_subtree(ctx, root, cleaned, 0)
         {
-            let start_mod = match import.kind {
-                ImportKind::Namespace => import.resolved_module.as_ref(),
-                ImportKind::Named => import
-                    .resolved_module
-                    .as_ref()
-                    .and_then(|m| self.resolve_namespace_in_module(m, &import.symbol, 0)),
-                ImportKind::Default | ImportKind::Wildcard => None,
-            };
-            if let Some(mut cur_mod) = start_mod {
-                let mut matched = true;
-                for seg in prefix_segs {
-                    let Some(next) = self.resolve_namespace_in_module(cur_mod, seg, 0) else {
-                        matched = false;
-                        break;
-                    };
-                    cur_mod = next;
-                }
-                if matched && let Some(tid) = self.resolve_in_module(cur_mod, qualified.member(), 0)
-                {
-                    return Some(tid);
-                }
-            } else if import.kind == ImportKind::Namespace && !qualified.prefix().contains("::") {
-                return self.resolve_by_module_segments(
-                    &import.module_segments,
-                    qualified.member(),
-                    0,
-                );
-            }
-        }
-
-        if let Some(tid) = self.unique_type_by_name(qualified.member()) {
             return Some(tid);
         }
-        if let Some(candidates) = self.types_by_name.get(qualified.member()) {
-            for &tid in candidates {
-                if qualified.matches_module(&self.types[tid.0].module_path) {
-                    return Some(tid);
+
+        self.file_wildcards(ctx).find_map(|imp| {
+            self.resolve_scoped(
+                ctx,
+                imp.resolved_module.as_ref()?,
+                imp.target_scope,
+                cleaned,
+                0,
+            )
+        })
+    }
+
+    fn resolve_scoped(
+        &self,
+        ctx: TypeLookupCtx<'_>,
+        target: &ModulePath,
+        scope: ImportTargetScope,
+        symbol: &str,
+        depth: usize,
+    ) -> Option<TypeId> {
+        if scope == ImportTargetScope::ModuleTree {
+            self.resolve_in_subtree(ctx, target, symbol, depth)
+        } else {
+            self.resolve_in_module(ctx, target, symbol, depth)
+        }
+    }
+
+    fn resolve_mod_import(
+        &self,
+        ctx: TypeLookupCtx<'_>,
+        module: &ModulePath,
+        name: &str,
+        depth: usize,
+    ) -> Option<TypeId> {
+        let lang = self.files[ctx.file_id.0].language;
+        self.imports_by_module
+            .get(&(lang, module))
+            .and_then(|m| m.get(name))
+            .and_then(|imps| {
+                resolve_unique(imps, |imp| self.resolve_import_at_depth(ctx, imp, depth))
+            })
+    }
+
+    fn lookup_type_in_mod(
+        &self,
+        lang: LanguageId,
+        module: &ModulePath,
+        symbol: &str,
+        allow_test: bool,
+    ) -> Option<TypeId> {
+        self.prod
+            .by_mod
+            .get(&(lang, module, symbol))
+            .copied()
+            .or_else(|| {
+                allow_test
+                    .then(|| self.test.by_mod.get(&(lang, module, symbol)).copied())
+                    .flatten()
+            })
+    }
+
+    fn file_wildcards<'b>(
+        &'b self,
+        ctx: TypeLookupCtx<'_>,
+    ) -> impl Iterator<Item = &'a ImportDecl> + use<'a, 'b> {
+        let test = ctx
+            .in_test
+            .then(|| self.test.wildcards_by_file[ctx.file_id.0].as_slice());
+        let prod = Some(self.prod.wildcards_by_file[ctx.file_id.0].as_slice());
+        [test, prod]
+            .into_iter()
+            .flatten()
+            .flatten()
+            .copied()
+            .filter(|imp| imp.origin == ImportOrigin::Project)
+    }
+
+    fn module_exports<'b>(
+        &'b self,
+        lang: LanguageId,
+        module: &ModulePath,
+        allow_test: bool,
+    ) -> impl Iterator<Item = &'a ExportDecl> + use<'a, 'b> {
+        let prod = self
+            .prod
+            .exports_by_mod
+            .get(&lang)
+            .and_then(|m| m.get(module))
+            .map(Vec::as_slice);
+        let test = allow_test
+            .then(|| {
+                self.test
+                    .exports_by_mod
+                    .get(&lang)?
+                    .get(module)
+                    .map(Vec::as_slice)
+            })
+            .flatten();
+        [prod, test].into_iter().flatten().flatten().copied()
+    }
+
+    fn resolve_qualified(
+        &self,
+        ctx: TypeLookupCtx<'_>,
+        qualified: QualifiedPath<'_>,
+    ) -> Option<TypeId> {
+        let file = &self.files[ctx.file_id.0];
+        let lang = file.language;
+        let sep = if qualified.prefix().contains("::") {
+            "::"
+        } else {
+            file.member_separator
+        };
+        let segs: Vec<String> = if sep.is_empty() {
+            vec![qualified.prefix().to_string()]
+        } else {
+            qualified
+                .prefix()
+                .split(sep)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        };
+        let first = segs.first()?;
+
+        let file_imports = ctx
+            .in_test
+            .then(|| self.test.imports_by_file[ctx.file_id.0].get(first.as_str()))
+            .flatten()
+            .or_else(|| self.prod.imports_by_file[ctx.file_id.0].get(first.as_str()));
+        if let Some(imports) = file_imports {
+            return resolve_unique(imports, |import| {
+                if import.origin != ImportOrigin::Project {
+                    return None;
                 }
+                let base = import.resolved_module.as_ref()?;
+                let mut cur_mod = match import.kind {
+                    ImportKind::Namespace => base.clone(),
+                    ImportKind::Named => self
+                        .resolve_namespace_in_module(ctx, base, &import.symbol, 0)
+                        .cloned()
+                        .unwrap_or_else(|| base.push(&import.symbol)),
+                    ImportKind::Default | ImportKind::Wildcard => return None,
+                };
+                for seg in &segs[1..] {
+                    cur_mod = self
+                        .resolve_namespace_in_module(ctx, &cur_mod, seg.as_str(), 0)
+                        .cloned()
+                        .unwrap_or_else(|| cur_mod.push(seg.as_str()));
+                }
+                self.resolve_scoped(ctx, &cur_mod, import.target_scope, qualified.member(), 0)
+            });
+        }
+
+        if let Some(decl) = file.module_decls.iter().find(|d| d.name == *first) {
+            let target = decl
+                .resolved_module
+                .clone()
+                .unwrap_or_else(|| ctx.module_path.push(&decl.name))
+                .extend_segments(&segs[1..]);
+            return self.resolve_in_module(ctx, &target, qualified.member(), 0);
+        }
+
+        let child_mod = ctx.module_path.extend_segments(&segs);
+        let exact_mod = ModulePath::new(segs);
+        for cand in [&child_mod, &exact_mod] {
+            if self.prod.modules.contains(&(lang, cand))
+                || (ctx.in_test && self.test.modules.contains(&(lang, cand)))
+            {
+                return self.resolve_in_module(ctx, cand, qualified.member(), 0);
             }
         }
-        for &mod_path in self.exports_by_module.keys() {
-            if qualified.matches_module(mod_path)
-                && let Some(tid) = self.resolve_in_module(mod_path, qualified.member(), 0)
-            {
-                return Some(tid);
-            }
+        let in_tree = file
+            .implicit_scope_root
+            .as_ref()
+            .is_some_and(|root| exact_mod.is_same_or_child_of(root))
+            || self.file_wildcards(ctx).any(|imp| {
+                imp.target_scope == ImportTargetScope::ModuleTree
+                    && imp
+                        .resolved_module
+                        .as_ref()
+                        .is_some_and(|m| exact_mod.is_same_or_child_of(m))
+            });
+        if in_tree {
+            return self.resolve_in_subtree(ctx, &exact_mod, qualified.member(), 0);
         }
         None
     }
 
-    fn resolve_import_at_depth(&self, import: &ImportDecl, depth: usize) -> Option<TypeId> {
-        if depth >= 8 {
+    fn resolve_import_at_depth(
+        &self,
+        ctx: TypeLookupCtx<'_>,
+        import: &ImportDecl,
+        depth: usize,
+    ) -> Option<TypeId> {
+        if depth >= 8 || import.origin != ImportOrigin::Project {
             return None;
         }
+        let resolved_mod = import.resolved_module.as_ref()?;
         match import.kind {
-            ImportKind::Default => {
-                if let Some(resolved_mod) = import.resolved_module.as_ref() {
-                    return self.resolve_default_in_module(resolved_mod, depth + 1);
-                }
-                if import.module_segments.len() < 2 {
-                    return None;
-                }
-                for (&mod_path, &tid) in &self.default_type_by_module {
-                    if mod_path
-                        .matches_suffix(import.module_segments.iter().rev().map(String::as_str))
-                    {
-                        return Some(tid);
-                    }
-                }
-                for &mod_path in self.exports_by_module.keys() {
-                    if mod_path
-                        .matches_suffix(import.module_segments.iter().rev().map(String::as_str))
-                        && let Some(tid) = self.resolve_default_in_module(mod_path, depth + 1)
-                    {
-                        return Some(tid);
-                    }
-                }
-                None
-            }
-            ImportKind::Named => {
-                if let Some(resolved_mod) = import.resolved_module.as_ref() {
-                    return self.resolve_in_module(resolved_mod, &import.symbol, depth + 1);
-                }
-                if import.module_segments.is_empty() {
-                    return None;
-                }
-                self.unique_type_by_name(&import.symbol).or_else(|| {
-                    self.resolve_by_module_segments(
-                        &import.module_segments,
-                        &import.symbol,
-                        depth + 1,
-                    )
-                })
-            }
+            ImportKind::Default => self.resolve_default_in_module(ctx, resolved_mod, depth + 1),
+            ImportKind::Named => self.resolve_scoped(
+                ctx,
+                resolved_mod,
+                import.target_scope,
+                &import.symbol,
+                depth + 1,
+            ),
             ImportKind::Namespace | ImportKind::Wildcard => None,
         }
     }
 
-    fn resolve_by_module_segments(
+    fn resolve_in_subtree(
         &self,
-        segments: &[String],
+        ctx: TypeLookupCtx<'_>,
+        root: &ModulePath,
         symbol: &str,
         depth: usize,
     ) -> Option<TypeId> {
-        if depth >= 8 || segments.is_empty() {
+        if depth >= 8 {
             return None;
         }
-        if let Some(candidates) = self.types_by_name.get(symbol) {
+        let lang = self.files[ctx.file_id.0].language;
+        if let Some(candidates) = self.types_by_lang_name.get(&(lang, symbol)) {
+            let mut slots: [(Option<TypeId>, bool); 2] = [(None, false); 2];
             for &tid in candidates {
-                if self.types[tid.0]
-                    .module_path
-                    .matches_suffix(segments.iter().rev().map(String::as_str))
+                let ty = &self.types[tid.0];
+                if !ty.module_path.is_same_or_child_of(root)
+                    || (ty.decl.visibility == Visibility::Private
+                        && !ctx.module_path.is_same_or_child_of(&ty.module_path))
                 {
-                    return Some(tid);
+                    continue;
+                }
+                let is_test = ty.decl.in_test_module || self.files[ty.file_id.0].is_test_file();
+                if is_test && !ctx.in_test {
+                    continue;
+                }
+                let (slot, ambig) = &mut slots[usize::from(is_test)];
+                if slot.is_some() {
+                    *ambig = true;
+                } else {
+                    *slot = Some(tid);
+                }
+            }
+            for (hit, ambig) in slots {
+                if ambig {
+                    return None;
+                }
+                if hit.is_some() {
+                    return hit;
                 }
             }
         }
-        for &mod_path in self.exports_by_module.keys() {
-            if mod_path.matches_suffix(segments.iter().rev().map(String::as_str))
-                && let Some(tid) = self.resolve_in_module(mod_path, symbol, depth + 1)
+        let mut matched: Option<TypeId> = None;
+        let export_maps = [
+            self.prod.exports_by_mod.get(&lang),
+            ctx.in_test
+                .then(|| self.test.exports_by_mod.get(&lang))
+                .flatten(),
+        ];
+        for &exp_mod in export_maps.into_iter().flatten().flat_map(BTreeMap::keys) {
+            if exp_mod.is_same_or_child_of(root)
+                && let Some(tid) = self.resolve_in_module(ctx, exp_mod, symbol, depth + 1)
             {
-                return Some(tid);
+                if matched.is_some_and(|prev| prev != tid) {
+                    return None;
+                }
+                matched = Some(tid);
             }
         }
-        None
+        matched
     }
 
     fn resolve_namespace_in_module(
         &self,
+        ctx: TypeLookupCtx<'_>,
         module: &ModulePath,
         name: &str,
         depth: usize,
@@ -318,136 +467,127 @@ impl<'a> TypeResolver<'a> {
         if depth >= 8 {
             return None;
         }
-        for export in self.exports_by_module.get(module)? {
-            let found = if export.is_wildcard && !export.exported_name.is_empty() {
-                (export.exported_name == name)
-                    .then_some(export.source_module.as_ref())
-                    .flatten()
-            } else if export.is_wildcard {
-                export
-                    .source_module
-                    .as_ref()
-                    .and_then(|src| self.resolve_namespace_in_module(src, name, depth + 1))
-            } else if !export.is_default && export.exported_name == name {
+        let lang = self.files[ctx.file_id.0].language;
+        self.module_exports(lang, module, ctx.in_test)
+            .find_map(|export| {
+                if export.is_wildcard && !export.exported_name.is_empty() {
+                    (export.exported_name == name)
+                        .then_some(export.source_module.as_ref())
+                        .flatten()
+                } else if export.is_wildcard {
+                    export
+                        .source_module
+                        .as_ref()
+                        .and_then(|src| self.resolve_namespace_in_module(ctx, src, name, depth + 1))
+                } else if !export.is_default && export.exported_name == name {
+                    let target = if export.symbol.is_empty() {
+                        name
+                    } else {
+                        export.symbol.as_str()
+                    };
+                    if let Some(src) = export.source_module.as_ref() {
+                        self.resolve_namespace_in_module(ctx, src, target, depth + 1)
+                    } else {
+                        let imps = self.imports_by_module.get(&(lang, module))?.get(target)?;
+                        resolve_unique(imps, |imp| {
+                            if imp.origin != ImportOrigin::Project {
+                                return None;
+                            }
+                            match imp.kind {
+                                ImportKind::Namespace => imp.resolved_module.as_ref(),
+                                ImportKind::Named => imp.resolved_module.as_ref().and_then(|s| {
+                                    self.resolve_namespace_in_module(ctx, s, &imp.symbol, depth + 1)
+                                }),
+                                ImportKind::Default | ImportKind::Wildcard => None,
+                            }
+                        })
+                    }
+                } else {
+                    None
+                }
+            })
+    }
+
+    fn resolve_in_module(
+        &self,
+        ctx: TypeLookupCtx<'_>,
+        module: &ModulePath,
+        symbol: &str,
+        depth: usize,
+    ) -> Option<TypeId> {
+        if depth >= 8 {
+            return None;
+        }
+        let lang = self.files[ctx.file_id.0].language;
+        if let Some(tid) = self.lookup_type_in_mod(lang, module, symbol, ctx.in_test) {
+            return Some(tid);
+        }
+        self.module_exports(lang, module, ctx.in_test)
+            .find_map(|export| {
+                if export.is_wildcard {
+                    let src = export
+                        .exported_name
+                        .is_empty()
+                        .then_some(export.source_module.as_ref())
+                        .flatten()?;
+                    return self.resolve_scoped(ctx, src, export.target_scope, symbol, depth + 1);
+                }
+                if export.is_default || export.exported_name != symbol {
+                    return None;
+                }
                 let target = if export.symbol.is_empty() {
-                    name
+                    symbol
                 } else {
                     export.symbol.as_str()
                 };
                 if let Some(src) = export.source_module.as_ref() {
-                    self.resolve_namespace_in_module(src, target, depth + 1)
-                } else {
-                    self.imports_by_module
-                        .get(module)
-                        .and_then(|m| m.get(target))
-                        .and_then(|imp| match imp.kind {
-                            ImportKind::Namespace => imp.resolved_module.as_ref(),
-                            ImportKind::Named => imp.resolved_module.as_ref().and_then(|s| {
-                                self.resolve_namespace_in_module(s, &imp.symbol, depth + 1)
-                            }),
-                            ImportKind::Default | ImportKind::Wildcard => None,
-                        })
+                    return if target == "default" {
+                        self.resolve_default_in_module(ctx, src, depth + 1)
+                    } else {
+                        self.resolve_scoped(ctx, src, export.target_scope, target, depth + 1)
+                    };
                 }
-            } else {
-                None
-            };
-            if found.is_some() {
-                return found;
-            }
-        }
-        None
+                if target != symbol
+                    && let Some(tid) = self.lookup_type_in_mod(lang, module, target, ctx.in_test)
+                {
+                    return Some(tid);
+                }
+                self.resolve_mod_import(ctx, module, target, depth + 1)
+            })
     }
 
-    fn resolve_in_module(&self, module: &ModulePath, symbol: &str, depth: usize) -> Option<TypeId> {
-        if depth >= 8 {
-            return None;
-        }
-        if let Some(&tid) = self.types_by_mod_name.get(&(module, symbol)) {
-            return Some(tid);
-        }
-        for export in self.exports_by_module.get(module)? {
-            if let Some(tid) = self.resolve_named_export(module, export, symbol, depth) {
-                return Some(tid);
-            }
-        }
-        None
-    }
-
-    fn resolve_named_export(
+    fn resolve_default_in_module(
         &self,
+        ctx: TypeLookupCtx<'_>,
         module: &ModulePath,
-        export: &ExportDecl,
-        symbol: &str,
         depth: usize,
     ) -> Option<TypeId> {
-        if export.is_wildcard {
-            return export
-                .exported_name
-                .is_empty()
-                .then_some(export.source_module.as_ref())
-                .flatten()
-                .and_then(|src| self.resolve_in_module(src, symbol, depth + 1));
-        }
-        if export.is_default || export.exported_name != symbol {
-            return None;
-        }
-        let target = if export.symbol.is_empty() {
-            symbol
-        } else {
-            export.symbol.as_str()
-        };
-        if let Some(src) = export.source_module.as_ref() {
-            return if target == "default" {
-                self.resolve_default_in_module(src, depth + 1)
-            } else {
-                self.resolve_in_module(src, target, depth + 1)
-            };
-        }
-        if target != symbol
-            && let Some(&tid) = self.types_by_mod_name.get(&(module, target))
-        {
-            return Some(tid);
-        }
-        self.imports_by_module
-            .get(module)
-            .and_then(|m| m.get(target))
-            .and_then(|imp| self.resolve_import_at_depth(imp, depth + 1))
-    }
-
-    fn resolve_default_in_module(&self, module: &ModulePath, depth: usize) -> Option<TypeId> {
         if depth >= 8 {
             return None;
         }
-        if let Some(&tid) = self.default_type_by_module.get(module) {
+        let lang = self.files[ctx.file_id.0].language;
+        if let Some(&tid) = self.prod.default_by_mod.get(&(lang, module)).or_else(|| {
+            ctx.in_test
+                .then(|| self.test.default_by_mod.get(&(lang, module)))
+                .flatten()
+        }) {
             return Some(tid);
         }
-        for export in self.exports_by_module.get(module)? {
-            if !export.is_default && export.exported_name != "default" {
-                continue;
-            }
-            let resolved = if let Some(src) = export.source_module.as_ref() {
-                if export.symbol.is_empty() || export.symbol == "default" {
-                    self.resolve_default_in_module(src, depth + 1)
+        self.module_exports(lang, module, ctx.in_test)
+            .filter(|e| e.is_default || e.exported_name == "default")
+            .find_map(|export| {
+                if let Some(src) = export.source_module.as_ref() {
+                    if export.symbol.is_empty() || export.symbol == "default" {
+                        self.resolve_default_in_module(ctx, src, depth + 1)
+                    } else {
+                        self.resolve_in_module(ctx, src, &export.symbol, depth + 1)
+                    }
+                } else if !export.symbol.is_empty() {
+                    self.lookup_type_in_mod(lang, module, export.symbol.as_str(), ctx.in_test)
+                        .or_else(|| self.resolve_mod_import(ctx, module, &export.symbol, depth + 1))
                 } else {
-                    self.resolve_in_module(src, &export.symbol, depth + 1)
+                    None
                 }
-            } else if !export.symbol.is_empty() {
-                self.types_by_mod_name
-                    .get(&(module, export.symbol.as_str()))
-                    .copied()
-                    .or_else(|| {
-                        self.imports_by_module
-                            .get(module)
-                            .and_then(|m| m.get(export.symbol.as_str()))
-                            .and_then(|imp| self.resolve_import_at_depth(imp, depth + 1))
-                    })
-            } else {
-                None
-            };
-            if resolved.is_some() {
-                return resolved;
-            }
-        }
-        None
+            })
     }
 }

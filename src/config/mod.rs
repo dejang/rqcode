@@ -321,7 +321,7 @@ impl Default for TestCouplingConfig {
             mocking: TestCouplingMockFlags::default(),
             abstractions: TestCouplingAbstractionFlags::default(),
             public_api_scope: PublicApiScope::BinaryOnly,
-            max_reexport_depth: 4,
+            max_reexport_depth: 16,
             severity: Severity::Error,
         }
     }

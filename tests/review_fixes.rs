@@ -35,6 +35,7 @@ fn non_rust_language_uses_generic_field_init_noun_in_test_coupling() {
     let ast = FileAst {
         path: "src/vault.ts".into(),
         relative_path: "src/vault.ts".into(),
+        implicit_scope_root: None,
         module_path: ModulePath::new(vec!["src".into(), "vault".into()]),
         language: ts_spec.id(),
         member_separator: ts_spec.member_separator(),

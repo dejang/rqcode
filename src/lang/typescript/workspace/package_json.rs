@@ -167,6 +167,19 @@ impl<'a> PackageIndex<'a> {
         index
     }
 
+    pub(super) fn nearest_package_dir(&mut self, file_dir: &Path) -> PathBuf {
+        let mut dir = file_dir;
+        loop {
+            if let Some(pkg) = self.load_manifest(dir) {
+                return pkg.dir;
+            }
+            match dir.parent() {
+                Some(parent) => dir = parent,
+                None => return PathBuf::new(),
+            }
+        }
+    }
+
     pub(super) fn resolve_subpath_import(
         &mut self,
         file_dir: &Path,

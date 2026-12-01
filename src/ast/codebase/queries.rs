@@ -2,7 +2,7 @@ use super::Codebase;
 use super::model::{ExternalFuncUsage, FuncId, IndexedFunc, IndexedType, TypeId, TypeTestProfile};
 use crate::ast::FileAst;
 use crate::ast::item::ParamAccess;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 pub(super) fn external_free_functions_for<'a>(
     files: &[FileAst],
@@ -95,11 +95,20 @@ pub(super) fn external_free_functions_for<'a>(
 pub(super) fn tests_for<'a>(
     cb: &'a Codebase,
     type_id: TypeId,
-    free_funcs_by_name: &HashMap<String, Vec<FuncId>>,
     func_param_types: &[HashSet<TypeId>],
-    file_imports_by_local_name: &[HashSet<String>],
 ) -> TypeTestProfile<'a> {
     let ty = cb.ty(type_id);
+    let type_helpers: HashSet<FuncId> = cb
+        .functions()
+        .iter()
+        .filter(|f| {
+            f.decl.is_free_function()
+                && !f.decl.role.is_test_code()
+                && !cb.file(f.file_id).is_test_file()
+                && func_param_types[f.id.0].contains(&type_id)
+        })
+        .map(|f| f.id)
+        .collect();
     let mut in_defining_module = Vec::new();
     let mut scattered_unit_tests = Vec::new();
     let mut integration_tests = Vec::new();
@@ -109,29 +118,13 @@ pub(super) fn tests_for<'a>(
             continue;
         }
         let constructs_type = func.resolved_constructions.contains(&type_id);
-        let file_imports = &file_imports_by_local_name[func.file_id.0];
-        let mut calls_type_helper = false;
-        if !constructs_type {
-            'calls: for call in &func.decl.calls {
-                if call.receiver.is_some() {
-                    continue;
-                }
-                let Some(cands) = free_funcs_by_name.get(&call.callee) else {
-                    continue;
-                };
-                for &cid in cands {
-                    if !func_param_types[cid.0].contains(&type_id) {
-                        continue;
-                    }
-                    if cb.func(cid).module_path == func.module_path
-                        || file_imports.contains(&call.callee)
-                    {
-                        calls_type_helper = true;
-                        break 'calls;
-                    }
-                }
-            }
-        }
+        let calls_type_helper = !constructs_type
+            && !type_helpers.is_empty()
+            && func
+                .resolved_callees
+                .iter()
+                .flatten()
+                .any(|cid| type_helpers.contains(cid));
         if !constructs_type && !calls_type_helper {
             continue;
         }

@@ -4,6 +4,7 @@ pub(crate) use super::body_acc::{
     unwrap_parenthesized,
 };
 use crate::ast::FileRole;
+use crate::ast::item::{CallKind, CallReceiver, LocalBinding, TypeRef};
 use crate::ast::similarity::{AstKind, LitKind, NameSpace, NormalizedTree, TreeBuilder};
 use std::ops::Range;
 use std::path::Path;
@@ -397,5 +398,50 @@ pub(crate) fn classify_file_role(
         FileRole::BinaryEntrypoint
     } else {
         FileRole::Module
+    }
+}
+
+/// Type or call origin inferred from an initializer expression across frontends.
+#[derive(Default)]
+pub(crate) struct ExprOrigin {
+    ty: Option<TypeRef>,
+    receiver: Option<CallReceiver>,
+    callee: Option<String>,
+    call_kind: Option<CallKind>,
+}
+
+impl ExprOrigin {
+    pub(crate) fn of_type(ty: Option<TypeRef>) -> Self {
+        Self {
+            ty,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn of_call(
+        receiver: Option<CallReceiver>,
+        callee: String,
+        call_kind: CallKind,
+    ) -> Self {
+        Self {
+            receiver,
+            callee: Some(callee),
+            call_kind: Some(call_kind),
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn into_type(self) -> Option<TypeRef> {
+        self.ty
+    }
+
+    pub(crate) fn into_local_binding(self, name: String) -> Option<LocalBinding> {
+        (self.ty.is_some() || self.callee.is_some()).then_some(LocalBinding {
+            name,
+            type_name: self.ty,
+            init_receiver: self.receiver,
+            init_callee: self.callee,
+            init_call_kind: self.call_kind,
+        })
     }
 }

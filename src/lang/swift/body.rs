@@ -1,15 +1,15 @@
 use super::behavior::SwiftBehavior;
-use super::calls::{self, SwiftCallRecorder};
+use super::calls::SwiftCallRecorder;
 use super::expr::{self, SwiftCondition, SwiftConditionalParts};
 use super::normalize::SwiftNormalizeDialect;
 use super::syntax;
 use super::{SwiftNode, coupling};
 use crate::ast::SyntaxTree;
-use crate::ast::item::{FieldAccess, LocalBinding};
-use crate::lang::common::{self, AccessMode, BodyAccumulator, BodyMetadataWalker};
+use crate::ast::item::FieldAccess;
+use crate::lang::common::{self, AccessMode, BodyAccumulator, BodyMetadataWalker, ExprOrigin};
 use std::collections::HashSet;
 
-pub(super) use super::calls::SwiftBodyContext;
+pub(super) use super::expr::SwiftBodyContext;
 pub(super) use crate::lang::common::ExtractedBody;
 
 pub(super) struct SwiftBodyWalker<'a, 'b> {
@@ -31,7 +31,7 @@ impl<'a> BodyMetadataWalker<'a> for SwiftBodyWalker<'a, '_> {
 
 impl<'a, 'b> SwiftBodyWalker<'a, 'b> {
     pub(super) fn new(tree: &'a SyntaxTree, ctx: SwiftBodyContext<'b>) -> Self {
-        let shadowed = ctx.param_names.iter().cloned().collect();
+        let shadowed = ctx.param_names().iter().cloned().collect();
         Self {
             tree,
             ctx,
@@ -42,10 +42,10 @@ impl<'a, 'b> SwiftBodyWalker<'a, 'b> {
 
     pub(super) fn extract(self, body: Option<SwiftNode<'a>>) -> ExtractedBody {
         let dialect = SwiftNormalizeDialect::new(
-            self.ctx.owner_methods,
-            self.ctx.owner_properties,
-            self.ctx.is_static_method,
-            self.ctx.param_names,
+            self.ctx.owner_methods(),
+            self.ctx.owner_properties(),
+            self.ctx.is_static_method(),
+            self.ctx.param_names(),
         );
         common::extract_body_with_dialect(self, dialect, body)
     }
@@ -328,12 +328,9 @@ impl<'a, 'b> SwiftBodyWalker<'a, 'b> {
         if node.is_leaf() {
             if node.kind().as_ref() == "simple_identifier" {
                 let name = node.text().into_owned();
-                let is_implicit_prop = calls::is_implicit_self_property(
-                    self.ctx.is_static_method,
-                    self.ctx.owner_properties,
-                    &self.shadowed,
-                    name.as_str(),
-                );
+                let is_implicit_prop = self
+                    .ctx
+                    .is_implicit_self_property(&self.shadowed, name.as_str());
                 if is_implicit_prop {
                     self.acc.push_field_access(FieldAccess {
                         receiver_param: String::from("self"),
@@ -363,23 +360,21 @@ impl<'a, 'b> SwiftBodyWalker<'a, 'b> {
     fn visit_property_declaration(&mut self, node: &SwiftNode<'a>) {
         for binding in syntax::extract_property_bindings(node) {
             if let Some(name) = expr::extract_pattern_name(&binding.pattern) {
-                let (type_name, init_callee) = match binding
+                let origin = match binding
                     .type_annotation
                     .as_ref()
-                    .and_then(|t| syntax::extract_type_ref(t, self.ctx.transparent_wrappers))
+                    .and_then(|t| syntax::extract_type_ref(t, self.ctx.transparent_wrappers()))
                 {
-                    Some(annotated) => (Some(annotated), None),
-                    None => binding.value.as_ref().map_or((None, None), |val| {
-                        expr::infer_expr_origin(val, self.ctx.transparent_wrappers)
-                    }),
+                    Some(annotated) => ExprOrigin::of_type(Some(annotated)),
+                    None => binding
+                        .value
+                        .as_ref()
+                        .map_or_else(ExprOrigin::default, |val| {
+                            self.ctx.infer_expr_origin(val, &self.shadowed)
+                        }),
                 };
-                if type_name.is_some() || init_callee.is_some() {
-                    self.acc.push_local_binding(LocalBinding {
-                        name,
-                        type_name,
-                        init_receiver: None,
-                        init_callee,
-                    });
+                if let Some(local) = origin.into_local_binding(name) {
+                    self.acc.push_local_binding(local);
                 }
             }
             for expr_node in [
@@ -428,12 +423,9 @@ impl<'a, 'b> SwiftBodyWalker<'a, 'b> {
         };
         let (target_info, next_mode) = match cur.kind().as_ref() {
             "simple_identifier"
-                if calls::is_implicit_self_property(
-                    self.ctx.is_static_method,
-                    self.ctx.owner_properties,
-                    &self.shadowed,
-                    cur.text().as_ref(),
-                ) =>
+                if self
+                    .ctx
+                    .is_implicit_self_property(&self.shadowed, cur.text().as_ref()) =>
             {
                 (Some((String::new(), false, None)), chained)
             }
@@ -449,7 +441,7 @@ impl<'a, 'b> SwiftBodyWalker<'a, 'b> {
                 (info, AccessMode::Read)
             }
             _ => {
-                let ty = expr::infer_expr_origin(&cur, self.ctx.transparent_wrappers).0;
+                let ty = self.ctx.infer_expr_origin(&cur, &self.shadowed).into_type();
                 (Some((String::new(), false, ty)), chained)
             }
         };

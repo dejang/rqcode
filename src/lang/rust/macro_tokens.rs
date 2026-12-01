@@ -1,5 +1,6 @@
 use super::TsNode;
 use super::behavior::{self, RustBehavior};
+use super::expr::{is_same_module_prefix, resolve_scoped_prefix};
 use super::syntax;
 use crate::ast::SyntaxTree;
 use crate::ast::item::{CallKind, CallReceiver, CallSite, FieldAccess, FieldInit};
@@ -7,16 +8,22 @@ use crate::lang::common::{MacroBodyFragment, is_comment_kind};
 
 /// Scans unexpanded Rust macro `token_tree` arguments (e.g., `assert_eq!(o.field, helper())`)
 /// to extract calls, field accesses, scoped references, and struct literal initializers.
-pub(super) struct MacroTokenScanner<'a> {
+pub(super) struct MacroTokenScanner<'a, 'b> {
     tree: &'a SyntaxTree,
+    scope: syntax::RustModuleScope<'b>,
     in_assert_macro: bool,
     data: MacroBodyFragment,
 }
 
-impl<'a> MacroTokenScanner<'a> {
-    pub(super) fn new(tree: &'a SyntaxTree, in_assert_macro: bool) -> Self {
+impl<'a, 'b> MacroTokenScanner<'a, 'b> {
+    pub(super) fn new(
+        tree: &'a SyntaxTree,
+        scope: syntax::RustModuleScope<'b>,
+        in_assert_macro: bool,
+    ) -> Self {
         Self {
             tree,
+            scope,
             in_assert_macro,
             data: MacroBodyFragment::default(),
         }
@@ -58,6 +65,62 @@ impl<'a> MacroTokenScanner<'a> {
         }
     }
 
+    fn record_literal(&mut self, nodes: &[TsNode<'a>], i: usize) -> Option<usize> {
+        let prev_ends_value = i > 0
+            && (matches!(
+                nodes[i - 1].kind().as_ref(),
+                "identifier"
+                    | "self"
+                    | "primitive_type"
+                    | "integer_literal"
+                    | "float_literal"
+                    | "char_literal"
+                    | "string_literal"
+                    | "raw_string_literal"
+                    | "boolean_literal"
+            ) || is_delimited_tree(&nodes[i - 1], "(")
+                || is_delimited_tree(&nodes[i - 1], "[")
+                || matches!(nodes[i - 1].text().as_ref(), ")" | "]" | "?" | "await"));
+        if nodes[i].text() == "-"
+            && !prev_ends_value
+            && i + 1 < nodes.len()
+            && matches!(
+                nodes[i + 1].kind().as_ref(),
+                "integer_literal" | "float_literal"
+            )
+        {
+            if let Some(nv) = behavior::parse_rust_numeric(&nodes[i + 1].text(), true) {
+                self.data.behavior.record_numeric(nv);
+            }
+            return Some(i + 2);
+        }
+        match nodes[i].kind().as_ref() {
+            "integer_literal" | "float_literal" => {
+                if let Some(nv) = behavior::parse_rust_numeric(&nodes[i].text(), false) {
+                    self.data.behavior.record_numeric(nv);
+                }
+                Some(i + 1)
+            }
+            "string_literal" | "raw_string_literal" | "char_literal" => {
+                self.data
+                    .behavior
+                    .record_string(behavior::unquote_rust_string(&nodes[i].text()));
+                Some(i + 1)
+            }
+            "boolean_literal" => {
+                self.data
+                    .behavior
+                    .record_bool(nodes[i].text().trim() == "true");
+                Some(i + 1)
+            }
+            _ if matches!(nodes[i].text().as_ref(), "true" | "false") => {
+                self.data.behavior.record_bool(nodes[i].text() == "true");
+                Some(i + 1)
+            }
+            _ => None,
+        }
+    }
+
     fn scan(&mut self, tree_node: &TsNode<'a>) {
         let nodes: Vec<TsNode<'a>> = tree_node
             .children()
@@ -87,52 +150,13 @@ impl<'a> MacroTokenScanner<'a> {
                 i += 1;
                 continue;
             }
-            if nodes[i].text() == "-"
-                && (i == 0 || !is_value_ending_token(&nodes[i - 1]))
-                && i + 1 < nodes.len()
-                && matches!(
-                    nodes[i + 1].kind().as_ref(),
-                    "integer_literal" | "float_literal"
-                )
-            {
-                if let Some(nv) = behavior::parse_rust_numeric(&nodes[i + 1].text(), true) {
-                    self.data.behavior.record_numeric(nv);
-                }
-                i += 2;
+            if let Some(next) = self.record_literal(nodes, i) {
+                i = next;
                 continue;
             }
-            match kind.as_ref() {
-                "integer_literal" | "float_literal" => {
-                    if let Some(nv) = behavior::parse_rust_numeric(&nodes[i].text(), false) {
-                        self.data.behavior.record_numeric(nv);
-                    }
-                    i += 1;
-                    continue;
-                }
-                "string_literal" | "raw_string_literal" | "char_literal" => {
-                    self.data
-                        .behavior
-                        .record_string(behavior::unquote_rust_string(&nodes[i].text()));
-                    i += 1;
-                    continue;
-                }
-                "boolean_literal" => {
-                    self.data
-                        .behavior
-                        .record_bool(nodes[i].text().trim() == "true");
-                    i += 1;
-                    continue;
-                }
-                _ if matches!(nodes[i].text().as_ref(), "true" | "false") => {
-                    self.data.behavior.record_bool(nodes[i].text() == "true");
-                    i += 1;
-                    continue;
-                }
-                "identifier" | "self" => {
-                    i = self.consume_ident(nodes, i);
-                    continue;
-                }
-                _ => {}
+            if matches!(kind.as_ref(), "identifier" | "self" | "super" | "crate") {
+                i = self.consume_ident(nodes, i);
+                continue;
             }
             i += 1;
         }
@@ -160,51 +184,19 @@ impl<'a> MacroTokenScanner<'a> {
         };
         let mut i = 0;
         while i < pat_nodes.len() {
-            let kind = pat_nodes[i].kind();
-            if kind == "token_tree" {
+            if pat_nodes[i].kind() == "token_tree" {
                 self.scan_match_pattern_tree(&pat_nodes[i]);
                 i += 1;
                 continue;
             }
-            if pat_nodes[i].text() == "-"
-                && (i == 0 || !is_value_ending_token(&pat_nodes[i - 1]))
-                && i + 1 < pat_nodes.len()
-                && matches!(
-                    pat_nodes[i + 1].kind().as_ref(),
-                    "integer_literal" | "float_literal"
-                )
-            {
-                if let Some(nv) = behavior::parse_rust_numeric(&pat_nodes[i + 1].text(), true) {
-                    self.data.behavior.record_numeric(nv);
-                }
-                i += 2;
+            if let Some(next) = self.record_literal(pat_nodes, i) {
+                i = next;
                 continue;
             }
-            match kind.as_ref() {
-                "integer_literal" | "float_literal" => {
-                    if let Some(nv) = behavior::parse_rust_numeric(&pat_nodes[i].text(), false) {
-                        self.data.behavior.record_numeric(nv);
-                    }
-                }
-                "string_literal" | "raw_string_literal" | "char_literal" => {
-                    self.data
-                        .behavior
-                        .record_string(behavior::unquote_rust_string(&pat_nodes[i].text()));
-                }
-                "boolean_literal" => {
-                    self.data
-                        .behavior
-                        .record_bool(pat_nodes[i].text().trim() == "true");
-                }
-                _ if matches!(pat_nodes[i].text().as_ref(), "true" | "false") => {
-                    self.data
-                        .behavior
-                        .record_bool(pat_nodes[i].text() == "true");
-                }
-                "identifier"
-                    if i + 2 < pat_nodes.len()
-                        && pat_nodes[i + 1].text() == "::"
-                        && pat_nodes[i + 2].kind() == "identifier" =>
+            if pat_nodes[i].kind() == "identifier" {
+                if i + 2 < pat_nodes.len()
+                    && pat_nodes[i + 1].text() == "::"
+                    && pat_nodes[i + 2].kind() == "identifier"
                 {
                     let mut parts = vec![pat_nodes[i].text().into_owned()];
                     let mut idx = i + 1;
@@ -219,10 +211,9 @@ impl<'a> MacroTokenScanner<'a> {
                     i = idx;
                     continue;
                 }
-                "identifier" if pat_nodes[i].text() == "None" => {
+                if pat_nodes[i].text() == "None" {
                     self.data.behavior.record_null();
                 }
-                _ => {}
             }
             i += 1;
         }
@@ -257,7 +248,10 @@ impl<'a> MacroTokenScanner<'a> {
     fn consume_ident(&mut self, nodes: &[TsNode<'a>], start: usize) -> usize {
         if start + 2 < nodes.len()
             && nodes[start + 1].text() == "::"
-            && nodes[start + 2].kind() == "identifier"
+            && matches!(
+                nodes[start + 2].kind().as_ref(),
+                "identifier" | "super" | "self"
+            )
         {
             return self.consume_scoped(nodes, start);
         }
@@ -312,7 +306,10 @@ impl<'a> MacroTokenScanner<'a> {
         let mut idx = start + 1;
         while idx + 1 < nodes.len()
             && nodes[idx].text() == "::"
-            && nodes[idx + 1].kind() == "identifier"
+            && matches!(
+                nodes[idx + 1].kind().as_ref(),
+                "identifier" | "super" | "self"
+            )
         {
             parts.push(nodes[idx + 1].text().into_owned());
             idx += 2;
@@ -330,7 +327,7 @@ impl<'a> MacroTokenScanner<'a> {
         let after_tf = skip_turbofish(nodes, idx);
         if after_tf < nodes.len() && is_delimited_tree(&nodes[after_tf], "(") {
             if let Some((callee, prefix)) = parts.split_last() {
-                if prefix.len() == 1 && matches!(prefix[0].as_str(), "super" | "self") {
+                if is_same_module_prefix(prefix, self.scope.inline_depth()) {
                     self.data.calls.push(CallSite {
                         kind: CallKind::SameModule,
                         callee: callee.clone(),
@@ -342,20 +339,16 @@ impl<'a> MacroTokenScanner<'a> {
                     self.scan(&nodes[after_tf]);
                     return after_tf + 1;
                 }
-                let normalized: Vec<&str> = prefix
-                    .iter()
-                    .map(String::as_str)
-                    .filter(|&s| s != "self" && s != "super")
-                    .collect();
-                let ty_path = normalized.join("::");
-                let is_type_ctor = normalized.last().is_some_and(|s| starts_ascii_upper(s));
+                let ty_path = resolve_scoped_prefix(prefix, &self.scope);
+                let owner = ty_path.rsplit("::").next();
+                let is_type_ctor = owner.is_some_and(starts_ascii_upper);
                 if is_type_ctor {
                     let ty_ref = syntax::rust_type_ref(ty_path.as_str());
                     if !self.data.constructed_types.contains(&ty_ref) {
                         self.data.constructed_types.push(ty_ref);
                     }
                     if starts_ascii_upper(callee)
-                        && let Some(&owner) = normalized.last()
+                        && let Some(owner) = owner
                         && !matches!(owner, "Option" | "Result")
                     {
                         self.data
@@ -391,8 +384,14 @@ impl<'a> MacroTokenScanner<'a> {
             self.record_struct_fields(&full_path, &nodes[after_tf]);
             self.scan(&nodes[after_tf]);
             return after_tf + 1;
-        } else if let Some(last) = parts.last() {
-            self.data.scoped_ident_refs.push(last.clone());
+        } else if let Some((last, prefix)) = parts.split_last() {
+            let resolved = resolve_scoped_prefix(prefix, &self.scope);
+            let entry = if resolved.is_empty() {
+                last.clone()
+            } else {
+                format!("{resolved}::{last}")
+            };
+            self.data.scoped_ident_refs.push(entry);
             self.record_scoped_variant(&parts);
         }
 
@@ -465,7 +464,9 @@ impl<'a> MacroTokenScanner<'a> {
     }
 
     fn record_struct_fields(&mut self, ty_name: &str, brace_tree: &TsNode<'a>) {
-        let ty_ref = syntax::rust_type_ref(ty_name);
+        let ty_ref = self
+            .scope
+            .normalize_type_ref(syntax::rust_type_ref(ty_name));
         if !self.data.constructed_types.contains(&ty_ref) {
             self.data.constructed_types.push(ty_ref.clone());
         }
@@ -500,23 +501,6 @@ impl<'a> MacroTokenScanner<'a> {
             }
         }
     }
-}
-
-fn is_value_ending_token(node: &TsNode<'_>) -> bool {
-    matches!(
-        node.kind().as_ref(),
-        "identifier"
-            | "self"
-            | "primitive_type"
-            | "integer_literal"
-            | "float_literal"
-            | "char_literal"
-            | "string_literal"
-            | "raw_string_literal"
-            | "boolean_literal"
-    ) || is_delimited_tree(node, "(")
-        || is_delimited_tree(node, "[")
-        || matches!(node.text().as_ref(), ")" | "]" | "?" | "await")
 }
 
 fn is_dot_member_token(node: &TsNode<'_>) -> bool {

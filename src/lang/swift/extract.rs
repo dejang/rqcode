@@ -86,10 +86,20 @@ impl<'a> SwiftExtractor<'a> {
         self.out.top_level_idents.sort_unstable();
         self.out.top_level_idents.dedup();
 
+        let implicit_scope_root = (!self.file_role.is_test_file())
+            .then(|| {
+                self.module_path
+                    .segments()
+                    .first()
+                    .map(|s| ModulePath::new(vec![s.clone()]))
+            })
+            .flatten();
+
         FileAst {
             path: self.tree.path().to_path_buf(),
             relative_path: self.tree.relative_path().to_path_buf(),
             module_path: self.module_path,
+            implicit_scope_root,
             language: self.tree.semantic_language_id(),
             member_separator: self.tree.language().member_separator(),
             role: self.file_role,

@@ -1,6 +1,7 @@
 use super::Visibility;
 use crate::ast::ModulePath;
 use crate::diagnostic::Span;
+use std::path::PathBuf;
 
 /// Semantic origin of an import declaration for external-boundary classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -39,7 +40,7 @@ pub struct ImportDecl {
     pub resolved_module: Option<ModulePath>,
     /// Raw module specifier string from source syntax (e.g., `"@/domain/tax"`, `"#internal/beta.js"`).
     pub raw_specifier: Option<String>,
-    /// Raw module path segments used as a suffix-matching fallback (e.g., integration-test imports).
+    /// Module path segments extracted from syntax or canonicalized during workspace resolution.
     pub module_segments: Vec<String>,
     pub kind: ImportKind,
     pub target_scope: ImportTargetScope,
@@ -64,6 +65,10 @@ impl ImportDecl {
 pub struct ModuleDecl {
     pub name: String,
     pub visibility: Visibility,
+    /// Optional resolved target module when a submodule points outside the default child path.
+    pub resolved_module: Option<ModulePath>,
+    /// Optional relative file path resolved from syntax (e.g., `#[path = "..."]`) for workspace remapping.
+    pub resolved_file_path: Option<PathBuf>,
     pub span: Span,
 }
 
@@ -77,8 +82,17 @@ pub enum ExportOrigin {
     ImportedBinding,
     /// Direct re-export (`export ... from "..."`, `pub use ...`, `@_exported import ...`) targeting a frontend-resolved module path.
     DirectInternal,
-    /// Direct re-export (`export ... from "..."`) targeting an unresolved external package or path alias.
+    /// Direct re-export targeting an unresolved project-internal alias specifier.
+    DirectUnresolvedProject,
+    /// Direct re-export (`export ... from "..."`) targeting an external dependency or non-project specifier.
     DirectExternal,
+}
+
+impl ExportOrigin {
+    #[must_use]
+    pub const fn is_external_or_unresolved(self) -> bool {
+        matches!(self, Self::DirectExternal | Self::DirectUnresolvedProject)
+    }
 }
 
 /// Export or re-export declaration used for cross-module and barrel resolution.
