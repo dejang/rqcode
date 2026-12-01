@@ -232,11 +232,11 @@ impl CstNormalizeDialect for RustNormalizeDialect {
                 norm.wrap_children(self, AstKind::Collection, node)
             }
             "assignment_expression" | "compound_assignment_expr" => {
-                norm.walk_assignment(self, node, "left", "right");
+                norm.walk_assignment(self, node, "left", "right", "=");
                 true
             }
             "binary_expression" => {
-                norm.walk_binary(self, node, "left", "right");
+                norm.walk_binary(self, node, "left", "right", &["&&", "||"]);
                 true
             }
             "await_expression" => {
@@ -244,7 +244,7 @@ impl CstNormalizeDialect for RustNormalizeDialect {
                 true
             }
             "unary_expression" => {
-                norm.walk_unary_fields(self, node, "operator", "value");
+                norm.walk_unary_fields(self, node, "operator", "value", &["*"]);
                 true
             }
             "return_expression" => {
@@ -252,11 +252,11 @@ impl CstNormalizeDialect for RustNormalizeDialect {
                 true
             }
             "break_expression" => {
-                norm.walk_tagged_named_children(self, AstKind::Return, "break", node);
+                norm.walk_tagged_named_children(self, AstKind::Jump, "break", node);
                 true
             }
             "continue_expression" => {
-                norm.walk_tagged_named_children(self, AstKind::Return, "continue", node);
+                norm.walk_tagged_named_children(self, AstKind::Jump, "continue", node);
                 true
             }
             "field_expression" => {
@@ -310,7 +310,7 @@ impl CstNormalizeDialect for RustNormalizeDialect {
                 true
             }
             "reference_expression" => {
-                let mark = norm.tb().enter(AstKind::Unary);
+                let mark = norm.tb().enter(AstKind::Ref);
                 let is_mut = node.children().any(|c| c.kind() == "mutable_specifier");
                 norm.tb().exact(if is_mut { "&mut" } else { "&" });
                 if let Some(val) = node.field("value") {

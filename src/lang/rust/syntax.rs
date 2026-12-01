@@ -4,6 +4,7 @@ use crate::ast::item::{
     CallReceiver, ImportOrigin, InterfaceImplRole, ModuleDecl, ParamAccess, ParamDecl, TypeRef,
     Visibility,
 };
+use std::path::Path;
 
 pub(super) fn collect_leaf_idents(node: &TsNode<'_>, out: &mut Vec<String>) {
     crate::lang::common::collect_leaf_idents(node, "identifier", out);
@@ -288,34 +289,119 @@ pub(super) fn extract_impl_target_type(node: &TsNode<'_>) -> Option<TypeRef> {
     }
 }
 
-/// Normalize relative Rust type paths (`super::T`, `self::T`, `crate::...`) into canonical
-/// module-qualified paths so `InterfaceImpl` resolution matches the declaring module scope.
-pub(super) fn normalize_rust_type_ref(
-    current_module: &crate::ast::ModulePath,
-    declared_modules: &std::collections::HashSet<String>,
-    ty_ref: TypeRef,
-    in_test_module: bool,
-) -> TypeRef {
-    let TypeRef::Named(raw) = ty_ref else {
-        return ty_ref;
-    };
-    let mut segs: Vec<String> = raw
-        .split("::")
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .collect();
-    if segs.len() < 2 {
-        return TypeRef::Named(raw);
+/// Per-file module context for resolving Rust `use` paths and relative type refs.
+#[derive(Clone, Copy)]
+pub(super) struct RustModuleScope<'a> {
+    file_path: &'a Path,
+    current_module: &'a crate::ast::ModulePath,
+    declared_modules: &'a std::collections::HashSet<String>,
+    external_modules: &'a std::collections::HashSet<String>,
+}
+
+impl<'a> RustModuleScope<'a> {
+    pub(super) const fn new(
+        file_path: &'a Path,
+        current_module: &'a crate::ast::ModulePath,
+        declared_modules: &'a std::collections::HashSet<String>,
+        external_modules: &'a std::collections::HashSet<String>,
+    ) -> Self {
+        Self {
+            file_path,
+            current_module,
+            declared_modules,
+            external_modules,
+        }
     }
-    let Some(name) = segs.pop() else {
-        return TypeRef::Named(raw);
-    };
-    if let Some(resolved_mod) =
-        resolve_rust_import_module(current_module, declared_modules, &segs, in_test_module)
-    {
-        TypeRef::Named(format!("{resolved_mod}::{name}"))
-    } else {
-        TypeRef::Named(raw)
+
+    pub(super) fn is_declared_module(self, name: &str) -> bool {
+        self.declared_modules.contains(name)
+    }
+    /// Normalize relative Rust type paths (`super::T`, `self::T`, `crate::...`) into canonical
+    /// module-qualified paths so `InterfaceImpl` resolution matches the declaring module scope.
+    pub(super) fn normalize_type_ref(self, ty_ref: TypeRef, in_test_module: bool) -> TypeRef {
+        let TypeRef::Named(raw) = ty_ref else {
+            return ty_ref;
+        };
+        let mut segs: Vec<String> = raw
+            .split("::")
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .collect();
+        if segs.len() < 2 {
+            return TypeRef::Named(raw);
+        }
+        let Some(name) = segs.pop() else {
+            return TypeRef::Named(raw);
+        };
+        if let Some(resolved_mod) = self.resolve_import_module(&segs, in_test_module) {
+            TypeRef::Named(format!("{resolved_mod}::{name}"))
+        } else {
+            TypeRef::Named(raw)
+        }
+    }
+
+    pub(super) fn resolve_import_module(
+        self,
+        raw_segments: &[String],
+        in_test_module: bool,
+    ) -> Option<crate::ast::ModulePath> {
+        let first = raw_segments.first()?.as_str();
+        let cur_segs = self.current_module.segments();
+        let is_tests_target =
+            cur_segs.first().map(String::as_str) == Some("tests") && cur_segs.len() >= 2;
+        let is_flat_integration_test = is_tests_target
+            && cur_segs.len() == 2
+            && !matches!(
+                self.file_path.file_name().and_then(|n| n.to_str()),
+                Some("main.rs" | "mod.rs" | "lib.rs")
+            );
+        let mut resolved = Vec::new();
+        match first {
+            "crate" => {
+                if is_tests_target {
+                    if is_flat_integration_test
+                        && raw_segments
+                            .get(1)
+                            .is_some_and(|seg| self.external_modules.contains(seg))
+                    {
+                        resolved.push(String::from("tests"));
+                    } else {
+                        resolved.extend(cur_segs[..2].iter().cloned());
+                    }
+                } else {
+                    resolved.push(String::from("crate"));
+                }
+                for seg in &raw_segments[1..] {
+                    apply_rust_module_segment(&mut resolved, seg)?;
+                }
+            }
+            _ if matches!(first, "self" | "super") || self.declared_modules.contains(first) => {
+                let routes_to_tests_root = is_flat_integration_test
+                    && match first {
+                        "super" => false,
+                        "self" => {
+                            !in_test_module
+                                && raw_segments
+                                    .get(1)
+                                    .is_some_and(|seg| self.external_modules.contains(seg))
+                        }
+                        name => self.external_modules.contains(name),
+                    };
+                if routes_to_tests_root {
+                    resolved.push(String::from("tests"));
+                } else {
+                    resolved.extend(cur_segs.iter().cloned());
+                    if in_test_module && matches!(first, "self" | "super") {
+                        resolved.push(String::from("tests"));
+                    }
+                }
+                for seg in raw_segments {
+                    apply_rust_module_segment(&mut resolved, seg)?;
+                }
+            }
+            _ => return None,
+        }
+        Some(crate::ast::ModulePath::new(resolved))
     }
 }
 
@@ -336,8 +422,12 @@ pub(super) fn apply_rust_module_segment(buf: &mut Vec<String>, seg: &str) -> Opt
     }
 }
 
-pub(super) fn collect_top_level_mods(tree: &SyntaxTree, root: &TsNode<'_>) -> Vec<ModuleDecl> {
+pub(super) fn collect_top_level_mods(
+    tree: &SyntaxTree,
+    root: &TsNode<'_>,
+) -> (Vec<ModuleDecl>, std::collections::HashSet<String>) {
     let mut mods = Vec::new();
+    let mut external_mod_names = std::collections::HashSet::new();
     let mut pending_cfg_test = false;
     let mut compact = String::new();
     for child in root.children() {
@@ -356,6 +446,9 @@ pub(super) fn collect_top_level_mods(tree: &SyntaxTree, root: &TsNode<'_>) -> Ve
                     .map(|n| n.text().into_owned())
                     .unwrap_or_default();
                 if !pending_cfg_test && name != "tests" && !name.is_empty() {
+                    if child.field("body").is_none() {
+                        external_mod_names.insert(name.clone());
+                    }
                     mods.push(ModuleDecl {
                         name,
                         visibility: extract_visibility(&child),
@@ -367,36 +460,7 @@ pub(super) fn collect_top_level_mods(tree: &SyntaxTree, root: &TsNode<'_>) -> Ve
             _ => pending_cfg_test = false,
         }
     }
-    mods
-}
-
-pub(super) fn resolve_rust_import_module(
-    current_module: &crate::ast::ModulePath,
-    declared_modules: &std::collections::HashSet<String>,
-    raw_segments: &[String],
-    in_test_module: bool,
-) -> Option<crate::ast::ModulePath> {
-    let first = raw_segments.first()?.as_str();
-    let mut resolved = Vec::new();
-    match first {
-        "crate" => {
-            resolved.push(String::from("crate"));
-            for seg in &raw_segments[1..] {
-                apply_rust_module_segment(&mut resolved, seg)?;
-            }
-        }
-        _ if matches!(first, "self" | "super") || declared_modules.contains(first) => {
-            resolved.extend(current_module.segments().iter().cloned());
-            if in_test_module && matches!(first, "self" | "super") {
-                resolved.push(String::from("tests"));
-            }
-            for seg in raw_segments {
-                apply_rust_module_segment(&mut resolved, seg)?;
-            }
-        }
-        _ => return None,
-    }
-    Some(crate::ast::ModulePath::new(resolved))
+    (mods, external_mod_names)
 }
 
 pub(super) fn classify_import_origin(

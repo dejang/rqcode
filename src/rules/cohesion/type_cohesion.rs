@@ -51,6 +51,9 @@ pub fn is_trivial_accessor(
                 | AstKind::Try
                 | AstKind::Closure
                 | AstKind::Binary
+                | AstKind::ShortCircuit
+                | AstKind::CompoundAssign
+                | AstKind::Jump
                 | AstKind::Index
                 | AstKind::Construct
                 | AstKind::Bind

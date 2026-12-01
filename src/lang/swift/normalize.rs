@@ -401,10 +401,10 @@ impl CstNormalizeDialect for SwiftNormalizeDialect<'_> {
                 if let Some(member) = implicit_member_name(node) {
                     norm.tb().exact(member);
                 } else {
-                    norm.walk_unary_fields(self, node, "operation", "target");
+                    norm.walk_unary_fields(self, node, "operation", "target", &["&"]);
                 }
             }
-            "assignment" => norm.walk_assignment(self, node, "target", "result"),
+            "assignment" => norm.walk_assignment(self, node, "target", "result", "="),
             "additive_expression"
             | "multiplicative_expression"
             | "comparison_expression"
@@ -414,23 +414,27 @@ impl CstNormalizeDialect for SwiftNormalizeDialect<'_> {
             | "nil_coalescing_expression"
             | "bitwise_operation"
             | "range_expression"
-            | "infix_expression" => norm.walk_binary(self, node, "lhs", "rhs"),
+            | "infix_expression" => {
+                norm.walk_binary(self, node, "lhs", "rhs", &["&&", "||", "??"]);
+            }
             "await_expression" => {
                 norm.walk_tagged_named_children(self, AstKind::Unary, "await", node);
             }
-            "postfix_expression" => norm.walk_unary_fields(self, node, "operation", "target"),
+            "postfix_expression" => {
+                norm.walk_unary_fields(self, node, "operation", "target", &[]);
+            }
             "control_transfer_statement" => {
-                let kw = node
+                let (kind, kw) = node
                     .children()
                     .next()
-                    .map_or("return", |c| match c.text().trim() {
-                        "break" => "break",
-                        "continue" => "continue",
-                        "throw" => "throw",
-                        "fallthrough" => "fallthrough",
-                        _ => "return",
+                    .map_or((AstKind::Return, "return"), |c| match c.text().trim() {
+                        "break" => (AstKind::Jump, "break"),
+                        "continue" => (AstKind::Jump, "continue"),
+                        "throw" => (AstKind::Jump, "throw"),
+                        "fallthrough" => (AstKind::Jump, "fallthrough"),
+                        _ => (AstKind::Return, "return"),
                     });
-                norm.walk_tagged_named_children(self, AstKind::Return, kw, node);
+                norm.walk_tagged_named_children(self, kind, kw, node);
             }
             "value_argument_label" => norm.tb().symbol(NameSpace::Label, node.text().trim()),
             _ => return false,

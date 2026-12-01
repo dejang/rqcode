@@ -1,9 +1,8 @@
 use super::TsNode;
 use super::syntax;
+use crate::ast::SyntaxTree;
 use crate::ast::item::{ExportDecl, ExportOrigin, ImportDecl, ImportKind, Visibility};
-use crate::ast::{ModulePath, SyntaxTree};
 use crate::diagnostic::Span;
-use std::collections::HashSet;
 
 struct UseContext<'a> {
     in_test_module: bool,
@@ -13,22 +12,16 @@ struct UseContext<'a> {
 
 pub(super) struct RustImportExtractor<'a, 'b> {
     tree: &'a SyntaxTree,
-    module_path: &'b ModulePath,
-    declared_modules: &'b HashSet<String>,
+    scope: syntax::RustModuleScope<'b>,
     imports: Vec<ImportDecl>,
     exports: Vec<ExportDecl>,
 }
 
 impl<'a, 'b> RustImportExtractor<'a, 'b> {
-    pub(super) const fn new(
-        tree: &'a SyntaxTree,
-        module_path: &'b ModulePath,
-        declared_modules: &'b HashSet<String>,
-    ) -> Self {
+    pub(super) const fn new(tree: &'a SyntaxTree, scope: syntax::RustModuleScope<'b>) -> Self {
         Self {
             tree,
-            module_path,
-            declared_modules,
+            scope,
             imports: Vec::new(),
             exports: Vec::new(),
         }
@@ -62,12 +55,9 @@ impl<'a, 'b> RustImportExtractor<'a, 'b> {
         alias: Option<String>,
         ctx: &UseContext<'_>,
     ) {
-        let resolved_module = syntax::resolve_rust_import_module(
-            self.module_path,
-            self.declared_modules,
-            &raw_segments,
-            ctx.in_test_module,
-        );
+        let resolved_module = self
+            .scope
+            .resolve_import_module(&raw_segments, ctx.in_test_module);
         let origin =
             syntax::classify_import_origin(&raw_segments, resolved_module.as_ref(), &symbol);
         let module_segments = match &resolved_module {
@@ -134,7 +124,7 @@ impl<'a, 'b> RustImportExtractor<'a, 'b> {
                 if symbol == "self" {
                     let mut segs = prefix.clone();
                     if let Some(mod_sym) = segs.pop() {
-                        if segs.is_empty() && self.declared_modules.contains(&mod_sym) {
+                        if segs.is_empty() && self.scope.is_declared_module(&mod_sym) {
                             segs.push(String::from("self"));
                         }
                         self.record_import(segs, ImportKind::Named, mod_sym, None, ctx);
@@ -162,7 +152,7 @@ impl<'a, 'b> RustImportExtractor<'a, 'b> {
                             let Some(parent_sym) = segs.pop() else { return };
                             symbol = parent_sym;
                         }
-                        if segs.is_empty() && self.declared_modules.contains(&symbol) {
+                        if segs.is_empty() && self.scope.is_declared_module(&symbol) {
                             segs.push(String::from("self"));
                         }
                         self.record_import(segs, ImportKind::Named, symbol, alias, ctx);

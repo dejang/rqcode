@@ -332,7 +332,7 @@ fn ast_grep_tsx_rules_respect_skip_tests_and_isolate_from_ts_rules() -> Result<(
         &[
             (
                 "rqcode.toml",
-                "[cohesion]\nenabled = false\n[test_coupling]\nenabled = false\n[similarity]\nenabled = false\n[ast_grep]\nbuiltin_rules = false\nrules_dir = \".rqcode/rules\"\n\n[[ast_grep.rules]]\nid = \"inline-no-danger\"\nlanguage = \"tsx\"\nseverity = \"warning\"\nmessage = \"inline rule forbids dangerouslySetInnerHTML\"\npattern = \"<div dangerouslySetInnerHTML={$VAL} />\"\n",
+                "[cohesion]\nenabled = false\n[test_coupling]\nenabled = false\n[similarity]\nenabled = false\n[overtesting]\nenabled = false\n[ast_grep]\nbuiltin_rules = false\nrules_dir = \".rqcode/rules\"\n\n[[ast_grep.rules]]\nid = \"inline-no-danger\"\nlanguage = \"tsx\"\nseverity = \"warning\"\nmessage = \"inline rule forbids dangerouslySetInnerHTML\"\npattern = \"<div dangerouslySetInnerHTML={$VAL} />\"\n",
             ),
             (
                 ".rqcode/rules/tsx-no-raw-img.yml",

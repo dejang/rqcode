@@ -149,6 +149,52 @@ impl<'a, 'b> TsBodyContext<'a, 'b> {
         }
     }
 
+    pub(super) fn extract_expr_receiver(&self, node: &TsNode<'_>) -> Option<CallReceiver> {
+        let unwrapped = unwrap_ts_receiver(node);
+        match unwrapped.kind().as_ref() {
+            "this" => Some(CallReceiver::SelfInstance),
+            "identifier" => Some(CallReceiver::Named(unwrapped.text().into_owned())),
+            "member_expression" => {
+                let mut fields = Vec::new();
+                let mut cur = unwrapped;
+                while cur.kind() == "member_expression" {
+                    let prop = cur.field("property")?;
+                    let obj = cur.field("object")?;
+                    fields.push(prop.text().into_owned());
+                    cur = unwrap_ts_receiver(&obj);
+                }
+                fields.reverse();
+                if cur.kind() == "identifier" {
+                    let root = cur.text();
+                    if self.namespace_imports.contains_key(root.as_ref()) {
+                        return Some(CallReceiver::Named(match fields.first() {
+                            Some(first)
+                                if first.chars().next().is_some_and(|c| c.is_ascii_uppercase()) =>
+                            {
+                                format!("{root}::{first}")
+                            }
+                            _ => root.into_owned(),
+                        }));
+                    }
+                    if root.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
+                        return Some(CallReceiver::Named(root.into_owned()));
+                    }
+                    return Some(CallReceiver::field_path(
+                        CallReceiver::Named(root.into_owned()),
+                        fields,
+                    ));
+                }
+                let base = self.extract_expr_receiver(&cur)?;
+                Some(CallReceiver::field_path(base, fields))
+            }
+            _ => match self.infer_expr_origin(&unwrapped).0 {
+                Some(TypeRef::SelfType) => Some(CallReceiver::SelfType),
+                Some(TypeRef::Named(name)) => Some(CallReceiver::Named(name)),
+                None => None,
+            },
+        }
+    }
+
     pub(super) fn extract_arg_receivers(
         &self,
         call_node: &TsNode<'_>,
@@ -158,18 +204,7 @@ impl<'a, 'b> TsBodyContext<'a, 'b> {
         };
         args.children()
             .filter(TsNode::is_named)
-            .map(|arg| {
-                let unwrapped = unwrap_ts_receiver(&arg);
-                match unwrapped.kind().as_ref() {
-                    "this" => Some(CallReceiver::SelfInstance),
-                    "identifier" => Some(CallReceiver::Named(unwrapped.text().into_owned())),
-                    _ => match self.infer_expr_origin(&unwrapped).0 {
-                        Some(TypeRef::SelfType) => Some(CallReceiver::SelfType),
-                        Some(TypeRef::Named(name)) => Some(CallReceiver::Named(name)),
-                        None => None,
-                    },
-                }
-            })
+            .map(|arg| self.extract_expr_receiver(&arg))
             .collect()
     }
 

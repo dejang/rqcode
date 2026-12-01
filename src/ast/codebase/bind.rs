@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 /// Binds function declarations, local variables, and call receivers to resolved [`TypeId`]s.
 pub(super) struct FunctionBinder<'a> {
     resolver: TypeResolver<'a>,
+    field_types: HashMap<(TypeId, &'a str), TypeId>,
 }
 
 struct ReturnTypeIndex {
@@ -128,8 +129,20 @@ impl FreeFuncTable {
 
 impl<'a> FunctionBinder<'a> {
     pub(super) fn new(files: &'a [FileAst], types: &'a [IndexedType]) -> Self {
+        let resolver = TypeResolver::new(files, types);
+        let field_types = types
+            .iter()
+            .flat_map(|ty| ty.decl.fields.iter().map(move |field| (ty, field)))
+            .filter_map(|(ty, field)| {
+                let ty_ref = field.type_name.as_ref()?;
+                let field_ty =
+                    resolver.resolve_type_ref(ty.file_id, &ty.module_path, Some(ty.id), ty_ref)?;
+                Some(((ty.id, field.name.as_str()), field_ty))
+            })
+            .collect();
         Self {
-            resolver: TypeResolver::new(files, types),
+            resolver,
+            field_types,
         }
     }
 
@@ -182,12 +195,17 @@ impl<'a> FunctionBinder<'a> {
         }
 
         let mut seen = HashSet::new();
-        let resolved_constructions = decl
-            .constructed_types
-            .iter()
-            .filter_map(|c| self.resolver.resolve_type_ref(file_id, m, owner, c))
-            .filter(|tid| seen.insert(*tid))
-            .collect();
+        let mut resolved_constructions = Vec::new();
+        let mut has_unresolved_constructions = false;
+        for c in &decl.constructed_types {
+            if let Some(tid) = self.resolver.resolve_type_ref(file_id, m, owner, c) {
+                if seen.insert(tid) {
+                    resolved_constructions.push(tid);
+                }
+            } else {
+                has_unresolved_constructions = true;
+            }
+        }
         let resolved_field_inits = decl
             .field_inits
             .iter()
@@ -214,6 +232,7 @@ impl<'a> FunctionBinder<'a> {
             resolved_return_type,
             resolved_params,
             resolved_constructions,
+            has_unresolved_constructions,
             resolved_local_types,
             resolved_call_receivers: Vec::new(),
             resolved_callees: Vec::new(),
@@ -351,10 +370,8 @@ impl<'a> FunctionBinder<'a> {
                     func.resolved_owner
                 } else {
                     match (call.kind, call.receiver.as_ref()) {
-                        (CallKind::Method, Some(CallReceiver::Named(recv))) => {
-                            func.resolved_local_types.get(recv).copied().or_else(|| {
-                                self.resolver.resolve(func.file_id, &func.module_path, recv)
-                            })
+                        (CallKind::Method, Some(recv)) => {
+                            self.resolve_receiver_for_func(func, recv)
                         }
                         (CallKind::Scoped, Some(CallReceiver::Named(recv))) => {
                             self.resolver.resolve(func.file_id, &func.module_path, recv)
@@ -512,6 +529,13 @@ impl<'a> FunctionBinder<'a> {
                 .get(name)
                 .copied()
                 .or_else(|| self.resolver.resolve(func.file_id, &func.module_path, name)),
+            CallReceiver::FieldPath { base, fields } => {
+                let mut current = self.resolve_receiver_for_func(func, base)?;
+                for field in fields {
+                    current = *self.field_types.get(&(current, field.as_str()))?;
+                }
+                Some(current)
+            }
         }
     }
 }

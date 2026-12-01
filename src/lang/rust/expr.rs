@@ -15,6 +15,19 @@ pub(super) fn extract_expr_receiver(node: &TsNode<'_>) -> Option<CallReceiver> {
             .and_then(|c| extract_expr_receiver(&c)),
         "self" => Some(CallReceiver::SelfInstance),
         "identifier" => Some(CallReceiver::Named(node.text().into_owned())),
+        "field_expression" => {
+            let mut fields = Vec::new();
+            let mut cur = node.clone();
+            while cur.kind() == "field_expression" {
+                let field = cur.field("field")?;
+                let val = cur.field("value")?;
+                fields.push(field.text().into_owned());
+                cur = val;
+            }
+            fields.reverse();
+            let base = extract_expr_receiver(&cur)?;
+            Some(CallReceiver::field_path(base, fields))
+        }
         _ => match infer_expr_origin(node).0 {
             Some(TypeRef::SelfType) => Some(CallReceiver::SelfType),
             Some(TypeRef::Named(name)) => Some(CallReceiver::Named(name)),

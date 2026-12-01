@@ -13,8 +13,7 @@ struct RegressionCase<'a> {
 
 #[test]
 fn point5_cross_language_import_resolution_regressions() -> Result<(), Box<dyn Error>> {
-    let tc_only =
-        "[cohesion]\nenabled = false\n[similarity]\nenabled = false\n[ast_grep]\nenabled = false\n";
+    let tc_only = "[cohesion]\nenabled = false\n[similarity]\nenabled = false\n[overtesting]\nenabled = false\n[ast_grep]\nenabled = false\n";
     let cases = [
         RegressionCase {
             label: "Rust inline #[cfg(test)] import resolves test call without shadowing prod",

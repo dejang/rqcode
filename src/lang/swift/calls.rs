@@ -184,20 +184,25 @@ impl<'a, 'b> SwiftCallRecorder<'a, 'b> {
                     self.record_type_member_call(obj_name, member, span);
                     return;
                 }
-                CallReceiver::Named(obj_name)
+                if is_implicit_self_property(
+                    self.ctx.is_static_method,
+                    self.ctx.owner_properties,
+                    self.shadowed,
+                    &obj_name,
+                ) {
+                    CallReceiver::field_path(CallReceiver::SelfInstance, vec![obj_name])
+                } else {
+                    CallReceiver::Named(obj_name)
+                }
             }
             "navigation_expression" => {
                 if let Some(qualified) = expr::extract_qualified_type_path(&target) {
                     self.record_type_member_call(qualified, member, span);
                     return;
                 }
-                CallReceiver::Named(target.text().into_owned())
+                self.extract_navigation_receiver(&target)
             }
-            _ => match expr::infer_expr_origin(&target, self.ctx.transparent_wrappers) {
-                (Some(TypeRef::SelfType), _) => CallReceiver::SelfType,
-                (Some(TypeRef::Named(ty_name)), _) => CallReceiver::Named(ty_name),
-                _ => CallReceiver::Named(target.text().into_owned()),
-            },
+            _ => self.fallback_receiver(&target),
         };
         self.acc.push_call(CallSite {
             kind: CallKind::Method,
@@ -207,5 +212,57 @@ impl<'a, 'b> SwiftCallRecorder<'a, 'b> {
             is_assertion: false,
             span,
         });
+    }
+
+    fn extract_navigation_receiver(&self, target: &SwiftNode<'a>) -> CallReceiver {
+        let mut fields = Vec::new();
+        let mut cur = target.clone();
+        while cur.kind() == "navigation_expression" {
+            let Some(field) = syntax::extract_navigation_member(&cur) else {
+                fields.clear();
+                break;
+            };
+            let Some(next) = cur.field("target") else {
+                fields.clear();
+                break;
+            };
+            fields.push(field);
+            cur = expr::unwrap_transparent_callee(&next);
+        }
+        if fields.is_empty() {
+            return CallReceiver::Named(target.text().into_owned());
+        }
+        let base = match cur.kind().as_ref() {
+            "self_expression" => CallReceiver::SelfInstance,
+            "simple_identifier" => {
+                let root = cur.text().into_owned();
+                if is_implicit_self_property(
+                    self.ctx.is_static_method,
+                    self.ctx.owner_properties,
+                    self.shadowed,
+                    &root,
+                ) {
+                    fields.push(root);
+                    CallReceiver::SelfInstance
+                } else {
+                    CallReceiver::Named(root)
+                }
+            }
+            _ => match expr::infer_expr_origin(&cur, self.ctx.transparent_wrappers).0 {
+                Some(TypeRef::SelfType) => CallReceiver::SelfType,
+                Some(TypeRef::Named(ty_name)) => CallReceiver::Named(ty_name),
+                None => return CallReceiver::Named(target.text().into_owned()),
+            },
+        };
+        fields.reverse();
+        CallReceiver::field_path(base, fields)
+    }
+
+    fn fallback_receiver(&self, node: &SwiftNode<'a>) -> CallReceiver {
+        match expr::infer_expr_origin(node, self.ctx.transparent_wrappers) {
+            (Some(TypeRef::SelfType), _) => CallReceiver::SelfType,
+            (Some(TypeRef::Named(ty_name)), _) => CallReceiver::Named(ty_name),
+            _ => CallReceiver::Named(node.text().into_owned()),
+        }
     }
 }

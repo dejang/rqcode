@@ -333,7 +333,7 @@ mod tests {
 
     #[test]
     fn ambiguous_alias_named_import_remains_reachable() {
-        let tc_only = "[cohesion]\nenabled = false\n[similarity]\nenabled = false\n[ast_grep]\nenabled = false\n";
+        let tc_only = "[cohesion]\nenabled = false\n[similarity]\nenabled = false\n[overtesting]\nenabled = false\n[ast_grep]\nenabled = false\n";
         let report = run_tc_project(&[
             ("rqcode.toml", tc_only),
             (
@@ -362,7 +362,7 @@ mod tests {
 
     #[test]
     fn namespace_reexport_does_not_resolve_arbitrary_named_imports() {
-        let tc_only = "[cohesion]\nenabled = false\n[similarity]\nenabled = false\n[ast_grep]\nenabled = false\n";
+        let tc_only = "[cohesion]\nenabled = false\n[similarity]\nenabled = false\n[overtesting]\nenabled = false\n[ast_grep]\nenabled = false\n";
         let report = run_tc_project(&[
             ("rqcode.toml", tc_only),
             (
@@ -393,7 +393,7 @@ mod tests {
 
     #[test]
     fn deep_barrel_and_renamed_local_export_resolve_cleanly() {
-        let tc_only = "[cohesion]\nenabled = false\n[similarity]\nenabled = false\n[ast_grep]\nenabled = false\n";
+        let tc_only = "[cohesion]\nenabled = false\n[similarity]\nenabled = false\n[overtesting]\nenabled = false\n[ast_grep]\nenabled = false\n";
         let report = run_tc_project(&[
             ("rqcode.toml", tc_only),
             (

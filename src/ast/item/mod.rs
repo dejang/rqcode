@@ -221,6 +221,57 @@ pub enum CallReceiver {
     SelfType,
     /// Named local variable, parameter, module, or type (`order.total()`, `Order::new()`).
     Named(String),
+    /// Flattened, non-empty field-access chain rooted at `base` (construct via [`Self::field_path`]).
+    FieldPath {
+        base: Box<Self>,
+        fields: Vec<String>,
+    },
+}
+
+impl CallReceiver {
+    /// Construct a flattened field-access path receiver; returns `base` unchanged when `fields` is empty.
+    #[must_use]
+    pub fn field_path(base: Self, fields: Vec<String>) -> Self {
+        if fields.is_empty() {
+            return base;
+        }
+        match base {
+            Self::FieldPath {
+                base: inner_base,
+                fields: mut inner_fields,
+            } => {
+                inner_fields.extend(fields);
+                Self::FieldPath {
+                    base: inner_base,
+                    fields: inner_fields,
+                }
+            }
+            other => Self::FieldPath {
+                base: Box::new(other),
+                fields,
+            },
+        }
+    }
+
+    /// Returns the root named identifier or path if this receiver is rooted at [`Self::Named`].
+    #[must_use]
+    pub fn root_named(&self) -> Option<&str> {
+        match self {
+            Self::Named(name) => Some(name.as_str()),
+            Self::FieldPath { base, .. } => base.root_named(),
+            Self::SelfInstance | Self::SelfType => None,
+        }
+    }
+
+    /// Whether this receiver is rooted at `self` or `Self` (directly or via owned fields).
+    #[must_use]
+    pub fn is_self_rooted(&self) -> bool {
+        match self {
+            Self::SelfInstance | Self::SelfType => true,
+            Self::FieldPath { base, .. } => base.is_self_rooted(),
+            Self::Named(_) => false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -412,6 +463,12 @@ impl FunctionDecl {
     #[must_use]
     pub fn has_self_receiver(&self) -> bool {
         self.self_receiver.is_some()
+    }
+
+    #[must_use]
+    pub const fn with_conditional_guard(mut self, guard: ConditionalGuard) -> Self {
+        self.conditional_guard = guard;
+        self
     }
 
     #[must_use]

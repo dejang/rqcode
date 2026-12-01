@@ -180,15 +180,24 @@ impl CstNormalizer {
         node: &CstNode<'_>,
         op_field: &str,
         operand_field: &str,
+        ref_ops: &[&str],
     ) {
-        let mark = self.tb.enter(AstKind::Unary);
-        let op_range = node
+        let op_node = node
             .field(op_field)
-            .or_else(|| node.children().find(|c| !c.is_named()))
-            .map(|op| {
-                self.tb.exact(op.text().trim());
-                op.range()
-            });
+            .or_else(|| node.children().find(|c| !c.is_named()));
+        let kind = if op_node
+            .as_ref()
+            .is_some_and(|op| ref_ops.contains(&op.text().trim()))
+        {
+            AstKind::Ref
+        } else {
+            AstKind::Unary
+        };
+        let mark = self.tb.enter(kind);
+        let op_range = op_node.map(|op| {
+            self.tb.exact(op.text().trim());
+            op.range()
+        });
         if let Some(operand) = node.field(operand_field) {
             self.walk(dialect, &operand);
         } else {
@@ -203,12 +212,22 @@ impl CstNormalizer {
         node: &CstNode<'_>,
         lhs_field: &str,
         rhs_field: &str,
+        plain_op: &str,
     ) {
-        let mark = self.tb.enter(AstKind::Assign);
-        if let Some(op) = node.field("operator") {
+        let op_node = node.field("operator");
+        let kind = if op_node
+            .as_ref()
+            .is_none_or(|op| op.text().trim() == plain_op)
+        {
+            AstKind::Assign
+        } else {
+            AstKind::CompoundAssign
+        };
+        let mark = self.tb.enter(kind);
+        if let Some(op) = op_node {
             self.tb.exact(op.text().trim());
         } else {
-            self.tb.exact("=");
+            self.tb.exact(plain_op);
         }
         if let Some(lhs) = node.field(lhs_field) {
             self.walk(dialect, &lhs);
@@ -225,13 +244,22 @@ impl CstNormalizer {
         node: &CstNode<'_>,
         lhs_field: &str,
         rhs_field: &str,
+        short_circuit_ops: &[&str],
     ) {
-        let mark = self.tb.enter(AstKind::Binary);
-        if let Some(op) = node
+        let op_node = node
             .field("operator")
             .or_else(|| node.field("op"))
-            .or_else(|| node.children().find(|c| !c.is_named()))
+            .or_else(|| node.children().find(|c| !c.is_named()));
+        let kind = if op_node
+            .as_ref()
+            .is_some_and(|op| short_circuit_ops.contains(&op.text().trim()))
         {
+            AstKind::ShortCircuit
+        } else {
+            AstKind::Binary
+        };
+        let mark = self.tb.enter(kind);
+        if let Some(op) = op_node {
             self.tb.exact(op.text().trim());
         }
         let lhs = node.field(lhs_field);

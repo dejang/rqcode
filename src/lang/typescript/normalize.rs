@@ -143,11 +143,11 @@ impl CstNormalizeDialect for TsNormalizeDialect {
             "subscript_expression" => norm.wrap_children(self, AstKind::Index, node),
             "array" => norm.wrap_children(self, AstKind::Collection, node),
             "assignment_expression" | "augmented_assignment_expression" => {
-                norm.walk_assignment(self, node, "left", "right");
+                norm.walk_assignment(self, node, "left", "right", "=");
                 true
             }
             "binary_expression" => {
-                norm.walk_binary(self, node, "left", "right");
+                norm.walk_binary(self, node, "left", "right", &["&&", "||", "??"]);
                 true
             }
             "await_expression" => {
@@ -155,7 +155,7 @@ impl CstNormalizeDialect for TsNormalizeDialect {
                 true
             }
             "unary_expression" => {
-                norm.walk_unary_fields(self, node, "operator", "argument");
+                norm.walk_unary_fields(self, node, "operator", "argument", &[]);
                 true
             }
             "return_statement" => {
@@ -163,15 +163,15 @@ impl CstNormalizeDialect for TsNormalizeDialect {
                 true
             }
             "throw_statement" => {
-                norm.walk_tagged_named_children(self, AstKind::Return, "throw", node);
+                norm.walk_tagged_named_children(self, AstKind::Jump, "throw", node);
                 true
             }
             "break_statement" => {
-                norm.walk_tagged_named_children(self, AstKind::Return, "break", node);
+                norm.walk_tagged_named_children(self, AstKind::Jump, "break", node);
                 true
             }
             "continue_statement" => {
-                norm.walk_tagged_named_children(self, AstKind::Return, "continue", node);
+                norm.walk_tagged_named_children(self, AstKind::Jump, "continue", node);
                 true
             }
             "call_expression" => {
@@ -212,7 +212,7 @@ impl CstNormalizeDialect for TsNormalizeDialect {
                 true
             }
             "update_expression" => {
-                let mark = norm.tb().enter(AstKind::Assign);
+                let mark = norm.tb().enter(AstKind::CompoundAssign);
                 if let Some(op) = node.field("operator") {
                     norm.tb().exact(op.text().trim());
                 }

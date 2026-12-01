@@ -63,16 +63,21 @@ pub enum AstKind {
     BranchArm,
     Loop,
     Return,
+    Jump,
     Try,
     Closure,
     Bind,
     Assign,
+    CompoundAssign,
     Call,
     Construct,
     Field,
     Index,
     Binary,
+    ShortCircuit,
     Unary,
+    /// Indirection unary operator (e.g. address-of `&`/`&mut` or dereference `*`).
+    Ref,
     Collection,
     Arg,
     Other,
@@ -101,6 +106,10 @@ impl AstKind {
             Self::Collection => 17,
             Self::Arg => 18,
             Self::Other => 19,
+            Self::Jump => 20,
+            Self::CompoundAssign => 21,
+            Self::ShortCircuit => 22,
+            Self::Ref => 23,
         }
     }
 

@@ -50,6 +50,7 @@ impl FixtureExpectation {
         config.cohesion.enabled = false;
         config.similarity.enabled = false;
         config.test_coupling.enabled = false;
+        config.overtesting.enabled = false;
         config.ast_grep.enabled = false;
         config.ast_grep.builtin_rules = false;
 
@@ -58,13 +59,14 @@ impl FixtureExpectation {
                 "cohesion" => config.cohesion.enabled = true,
                 "similarity" => config.similarity.enabled = true,
                 "test-coupling" => config.test_coupling.enabled = true,
+                "overtesting" => config.overtesting.enabled = true,
                 "ast-grep" => {
                     config.ast_grep.enabled = true;
                     config.ast_grep.builtin_rules = true;
                 }
                 other => {
                     return Err(format!(
-                        "unknown rule family `{other}` in expected.toml (expected cohesion, similarity, test-coupling, or ast-grep)"
+                        "unknown rule family `{other}` in expected.toml (expected cohesion, similarity, test-coupling, overtesting, or ast-grep)"
                     ));
                 }
             }

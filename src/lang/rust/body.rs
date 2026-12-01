@@ -6,9 +6,7 @@ use super::macro_tokens::MacroTokenScanner;
 use super::normalize::RustNormalizeDialect;
 use super::syntax;
 use crate::ast::SyntaxTree;
-use crate::ast::item::{
-    CallKind, CallReceiver, CallSite, FieldAccess, FieldInit, LocalBinding, TypeRef,
-};
+use crate::ast::item::{CallKind, CallReceiver, CallSite, FieldAccess, FieldInit, LocalBinding};
 use crate::diagnostic::Span;
 use crate::lang::common::{self, AccessMode, BodyAccumulator, BodyMetadataWalker, MemberFieldSpec};
 
@@ -16,6 +14,7 @@ pub(super) use crate::lang::common::ExtractedBody;
 
 pub(super) struct BodyWalker<'a> {
     tree: &'a SyntaxTree,
+    fn_nesting_depth: usize,
     acc: BodyAccumulator,
 }
 
@@ -33,6 +32,7 @@ impl<'a> BodyWalker<'a> {
     pub(super) fn new(tree: &'a SyntaxTree) -> Self {
         Self {
             tree,
+            fn_nesting_depth: 0,
             acc: BodyAccumulator::default(),
         }
     }
@@ -112,10 +112,15 @@ impl<'a> BodyWalker<'a> {
             "struct_pattern" => self.record_struct_pattern(node),
             "tuple_struct_pattern" => self.record_tuple_struct_pattern(node),
             "let_declaration" => self.record_local_binding(node),
-            "macro_invocation" => {
-                self.record_macro_invocation(node);
+            "closure_expression" | "function_item" => {
+                self.fn_nesting_depth += 1;
+                for child in node.children() {
+                    self.walk(&child, AccessMode::Read);
+                }
+                self.fn_nesting_depth -= 1;
                 return;
             }
+            "macro_invocation" => return self.record_macro_invocation(node),
             _ => {
                 if RustBehavior::new(self.acc.behavior_mut()).inspect_body_node(node) {
                     return;
@@ -209,7 +214,11 @@ impl<'a> BodyWalker<'a> {
         let macro_base = macro_name.trim().rsplit("::").next().unwrap_or("");
         let in_assert = behavior::is_assert_macro(macro_base);
         if let Some(tt) = node.children().find(|c| c.kind() == "token_tree") {
-            RustBehavior::new(self.acc.behavior_mut()).classify_macro_invocation(macro_base, &tt);
+            RustBehavior::new(self.acc.behavior_mut()).classify_macro(
+                macro_base,
+                &tt,
+                self.fn_nesting_depth == 0,
+            );
             let fragment =
                 MacroTokenScanner::new(self.tree, in_assert).scan_token_tree(macro_base, &tt);
             self.acc.extend_macro_data(fragment);
@@ -438,18 +447,8 @@ impl<'a> BodyWalker<'a> {
                     .map(|f| f.text().into_owned())
                     .unwrap_or_default();
                 let receiver = func_node.field("value").map(|v| {
-                    if v.kind() == "self" {
-                        CallReceiver::SelfInstance
-                    } else if v.kind() == "identifier" {
-                        CallReceiver::Named(v.text().into_owned())
-                    } else if let (Some(ty), _, _) = expr::infer_expr_origin(&v) {
-                        match ty {
-                            TypeRef::SelfType => CallReceiver::SelfType,
-                            TypeRef::Named(name) => CallReceiver::Named(name),
-                        }
-                    } else {
-                        CallReceiver::Named(v.text().into_owned())
-                    }
+                    expr::extract_expr_receiver(&v)
+                        .unwrap_or_else(|| CallReceiver::Named(v.text().into_owned()))
                 });
                 if !callee.is_empty() {
                     self.acc.push_call(CallSite {

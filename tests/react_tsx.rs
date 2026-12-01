@@ -99,7 +99,7 @@ fn intrinsic_jsx_tags_do_not_hide_test_only_apis_or_fields() -> Result<(), Box<d
         &[
             (
                 "rqcode.toml",
-                "[cohesion]\nenabled = false\n[similarity]\nenabled = false\n[ast_grep]\nenabled = false\n",
+                "[cohesion]\nenabled = false\n[similarity]\nenabled = false\n[overtesting]\nenabled = false\n[ast_grep]\nenabled = false\n",
             ),
             (
                 "src/main.tsx",

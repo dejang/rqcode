@@ -276,6 +276,16 @@ impl<'a> FeatureEnvyAnalyzer<'a> {
                 }
                 continue;
             }
+            // Skip calls through fields owned by `self` (`self.field.m()`). Before `FieldPath`
+            // resolution existed, those receivers were unresolved; keeping them exempt preserves
+            // composition/delegation semantics while foreign parameter/local chains still resolve.
+            if call
+                .receiver
+                .as_ref()
+                .is_some_and(CallReceiver::is_self_rooted)
+            {
+                continue;
+            }
             if call.kind != CallKind::Method {
                 continue;
             }
@@ -419,7 +429,7 @@ fn inspect_pure_body(func: &IndexedFunc) -> Option<usize> {
     for node in func.decl.body_tree.nodes() {
         if let NodeLabel::Struct(kind) = node.label() {
             match kind {
-                AstKind::Assign | AstKind::Loop => return None,
+                AstKind::Assign | AstKind::CompoundAssign | AstKind::Loop => return None,
                 AstKind::Call => call_nodes += 1,
                 _ => {}
             }

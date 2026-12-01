@@ -158,10 +158,10 @@ impl<'a> RustBehavior<'a> {
         }
     }
 
-    /// Classify a Rust macro invocation (`assert!`, `assert_eq!`, `assert_ne!`, `vec!`) into
-    /// behavioral facts.
-    pub(super) fn classify_macro_invocation(&mut self, macro_base: &str, tt: &TsNode<'_>) {
-        match macro_base {
+    /// Classify a Rust macro invocation (`assert!`, `assert_eq!`, `assert_ne!`, `panic!`, `vec!`)
+    /// into behavioral facts.
+    pub(super) fn classify_macro(&mut self, base: &str, tt: &TsNode<'_>, allow_abort: bool) {
+        match base {
             "assert_eq" | "debug_assert_eq" => {
                 self.facts.record_assertion(AssertionOutcome::Equality);
             }
@@ -169,6 +169,9 @@ impl<'a> RustBehavior<'a> {
                 self.facts.record_assertion(AssertionOutcome::Inequality);
             }
             "assert" | "debug_assert" => self.record_assert_token_tree(tt),
+            "panic" | "unreachable" if allow_abort => {
+                self.facts.record_assertion(AssertionOutcome::Other);
+            }
             "vec" => {
                 let inner_has_tokens = tt.children().any(|c| {
                     !is_comment_kind(c.kind().as_ref())

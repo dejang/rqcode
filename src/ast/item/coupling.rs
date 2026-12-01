@@ -50,6 +50,11 @@ impl AssertionSummary {
     pub const fn record_behavioral(&mut self) {
         self.behavioral_count += 1;
     }
+
+    #[must_use]
+    pub const fn has_any(&self) -> bool {
+        self.interaction_count > 0 || self.behavioral_count > 0
+    }
 }
 
 /// Exact-equality assertion on a value's debug/internal representation.
@@ -92,9 +97,11 @@ mod tests {
     #[test]
     fn coupling_facts_track_interaction_and_behavioral_assertions() {
         let mut facts = FunctionCouplingFacts::default();
+        assert!(!facts.assertions.has_any());
         facts.record_interaction_assertion();
         facts.record_behavioral_assertion();
         facts.record_interaction_assertion();
+        assert!(facts.assertions.has_any());
         assert_eq!(facts.assertions.interaction_count, 2);
         assert_eq!(facts.assertions.behavioral_count, 1);
     }

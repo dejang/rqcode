@@ -6,7 +6,9 @@ use super::jsx;
 use super::normalize::TsNormalizeDialect;
 use super::props::{self, ExtractedParams};
 use super::syntax;
-use crate::ast::item::{CallKind, CallReceiver, CallSite, FieldAccess, LocalBinding, TypeRef};
+use crate::ast::item::{
+    AssertionOutcome, CallKind, CallReceiver, CallSite, FieldAccess, LocalBinding, TypeRef,
+};
 use crate::diagnostic::Span;
 use crate::lang::common::{self, AccessMode, BodyAccumulator, BodyMetadataWalker};
 
@@ -16,6 +18,7 @@ pub(super) struct TsBodyWalker<'a, 'b> {
     ctx: &'b TsBodyContext<'a, 'b>,
     in_test_code: bool,
     in_type_context: bool,
+    fn_nesting_depth: usize,
     acc: BodyAccumulator,
 }
 
@@ -35,6 +38,7 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
             ctx,
             in_test_code,
             in_type_context: false,
+            fn_nesting_depth: 0,
             acc: BodyAccumulator::default(),
         }
     }
@@ -91,23 +95,7 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
                 return;
             }
             "call_expression" => return self.walk_call_expression(node),
-            "member_expression" => {
-                if self.in_type_context {
-                    return self.walk_children_read(node);
-                }
-                if self.in_test_code {
-                    TsBehavior::new(self.acc.behavior_mut()).inspect_member_assertion(node);
-                }
-                if let Some(raw_obj) = node.field("object")
-                    && let Some(prop) = node.field("property")
-                {
-                    let prop_name = prop.text().into_owned();
-                    TsBehavior::new(self.acc.behavior_mut())
-                        .maybe_record_domain_symbol(&raw_obj, &prop_name);
-                    self.record_member_or_subscript_access(node, &raw_obj, prop_name, mode);
-                }
-                return;
-            }
+            "member_expression" => return self.walk_member_expression(node, mode),
             "subscript_expression" => {
                 if self.in_type_context {
                     return self.walk_children_read(node);
@@ -124,6 +112,25 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
             "variable_declarator" => self.record_local_binding(node),
             "required_parameter" | "optional_parameter" => {
                 self.record_nested_param_object_pattern(node);
+            }
+            "arrow_function"
+            | "function_expression"
+            | "function_declaration"
+            | "generator_function"
+            | "generator_function_declaration"
+            | "method_definition"
+            | "class_static_block" => {
+                self.fn_nesting_depth += 1;
+                self.walk_children_read(node);
+                self.fn_nesting_depth -= 1;
+                return;
+            }
+            "throw_statement" => {
+                if self.in_test_code && !self.in_type_context && self.fn_nesting_depth == 0 {
+                    self.acc
+                        .behavior_mut()
+                        .record_assertion(AssertionOutcome::Other);
+                }
             }
             _ => {
                 if !self.in_type_context
@@ -148,6 +155,23 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
         };
         for child in node.children() {
             self.walk(&child, next_mode);
+        }
+    }
+
+    fn walk_member_expression(&mut self, node: &TsNode<'a>, mode: AccessMode) {
+        if self.in_type_context {
+            return self.walk_children_read(node);
+        }
+        if self.in_test_code {
+            TsBehavior::new(self.acc.behavior_mut()).inspect_member_assertion(node);
+        }
+        if let Some(raw_obj) = node.field("object")
+            && let Some(prop) = node.field("property")
+        {
+            let prop_name = prop.text().into_owned();
+            TsBehavior::new(self.acc.behavior_mut())
+                .maybe_record_domain_symbol(&raw_obj, &prop_name);
+            self.record_member_or_subscript_access(node, &raw_obj, prop_name, mode);
         }
     }
 
@@ -523,6 +547,14 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
     ) {
         if let Some(ns_node) = obj.field("object")
             && ns_node.kind() == "identifier"
+            && {
+                let ns_text = ns_node.text();
+                self.ctx.namespace_imports().contains_key(ns_text.as_ref())
+                    || !ns_text
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_ascii_uppercase())
+            }
             && let Some(ty_node) = obj.field("property")
             && ty_node
                 .text()
@@ -539,10 +571,14 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
                 span,
             );
         } else {
+            let receiver = self
+                .ctx
+                .extract_expr_receiver(obj)
+                .unwrap_or_else(|| CallReceiver::Named(obj.text().into_owned()));
             self.acc.push_call(CallSite {
                 kind: CallKind::Method,
                 callee,
-                receiver: Some(CallReceiver::Named(obj.text().into_owned())),
+                receiver: Some(receiver),
                 arg_receivers,
                 is_assertion,
                 span,

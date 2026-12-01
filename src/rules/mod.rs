@@ -1,5 +1,6 @@
 pub mod ast_grep;
 pub mod cohesion;
+pub mod overtesting;
 pub mod similarity;
 pub mod test_coupling;
 
@@ -93,6 +94,7 @@ impl RuleRegistry {
                 Box::new(similarity::SimilarityRule),
                 Box::new(cohesion::CohesionRule),
                 Box::new(test_coupling::TestCouplingRule),
+                Box::new(overtesting::OvertestingRule),
                 Box::new(ast_grep::AstGrepRule),
             ],
             loaded_ast_grep_dirs: Vec::new(),
@@ -207,6 +209,7 @@ mod tests {
         assert!(ids.contains(&"similarity"));
         assert!(ids.contains(&"cohesion"));
         assert!(ids.contains(&"test-coupling"));
+        assert!(ids.contains(&"overtesting"));
         assert!(ids.contains(&"ast-grep"));
         assert!(ids.contains(&"no-todo-macro"));
         assert!(ids.contains(&"no-unimplemented-macro"));
@@ -275,5 +278,6 @@ rule:
         assert!(ids.contains(&"similarity"));
         assert!(ids.contains(&"cohesion"));
         assert!(ids.contains(&"test-coupling"));
+        assert!(ids.contains(&"overtesting"));
     }
 }

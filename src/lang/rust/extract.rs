@@ -16,6 +16,7 @@ pub(super) struct RustExtractor<'a> {
     module_path: ModulePath,
     module_decls: Vec<ModuleDecl>,
     declared_modules: HashSet<String>,
+    external_modules: HashSet<String>,
     imports: Vec<ImportDecl>,
     exports: Vec<ExportDecl>,
     types: Vec<TypeDecl>,
@@ -31,6 +32,7 @@ impl<'a> RustExtractor<'a> {
             module_path,
             module_decls: Vec::new(),
             declared_modules: HashSet::new(),
+            external_modules: HashSet::new(),
             imports: Vec::new(),
             exports: Vec::new(),
             types: Vec::new(),
@@ -42,8 +44,10 @@ impl<'a> RustExtractor<'a> {
 
     pub(super) fn extract_file(mut self, role: FileRole) -> FileAst {
         let root = self.tree.root();
-        self.module_decls = syntax::collect_top_level_mods(self.tree, &root);
-        self.declared_modules = self.module_decls.iter().map(|m| m.name.clone()).collect();
+        let (module_decls, external_mods) = syntax::collect_top_level_mods(self.tree, &root);
+        self.declared_modules = module_decls.iter().map(|m| m.name.clone()).collect();
+        self.external_modules = external_mods;
+        self.module_decls = module_decls;
         self.walk_item_list(&root, false);
         self.top_level_idents.sort_unstable();
         self.top_level_idents.dedup();
@@ -90,12 +94,9 @@ impl<'a> RustExtractor<'a> {
                 }
                 "line_comment" | "block_comment" => continue,
                 "use_declaration" => {
-                    let (imports, exports) = RustImportExtractor::new(
-                        self.tree,
-                        &self.module_path,
-                        &self.declared_modules,
-                    )
-                    .extract_use(&child, item_in_test);
+                    let (imports, exports) =
+                        RustImportExtractor::new(self.tree, self.module_scope())
+                            .extract_use(&child, item_in_test);
                     self.imports.extend(imports);
                     self.exports.extend(exports);
                 }
@@ -295,18 +296,21 @@ impl<'a> RustExtractor<'a> {
         }
     }
 
+    fn module_scope(&self) -> syntax::RustModuleScope<'_> {
+        syntax::RustModuleScope::new(
+            self.tree.path(),
+            &self.module_path,
+            &self.declared_modules,
+            &self.external_modules,
+        )
+    }
+
     fn extract_impl(&mut self, node: &TsNode<'a>, in_test_module: bool) {
+        let scope = self.module_scope();
         let interface_name = node
             .field("trait")
             .and_then(|t| syntax::extract_base_type(&t).0)
-            .map(|tr| {
-                syntax::normalize_rust_type_ref(
-                    &self.module_path,
-                    &self.declared_modules,
-                    tr,
-                    in_test_module,
-                )
-            });
+            .map(|tr| scope.normalize_type_ref(tr, in_test_module));
         let is_interface_impl = node.field("trait").is_some();
         let owner_type = node
             .field("type")
@@ -317,14 +321,7 @@ impl<'a> RustExtractor<'a> {
         let impl_target = node
             .field("type")
             .and_then(|t| syntax::extract_impl_target_type(&t))
-            .map(|tr| {
-                syntax::normalize_rust_type_ref(
-                    &self.module_path,
-                    &self.declared_modules,
-                    tr,
-                    in_test_module,
-                )
-            });
+            .map(|tr| scope.normalize_type_ref(tr, in_test_module));
 
         if let (Some(iface), Some(target_type)) = (&interface_name, impl_target) {
             self.interface_impls.push(InterfaceImpl {

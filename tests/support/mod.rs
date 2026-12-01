@@ -8,6 +8,7 @@ pub(crate) fn cohesion_only_config() -> Config {
     cfg.cohesion.enabled = true;
     cfg.similarity.enabled = false;
     cfg.test_coupling.enabled = false;
+    cfg.overtesting.enabled = false;
     cfg.ast_grep.enabled = false;
     cfg.ast_grep.builtin_rules = false;
     cfg

@@ -75,6 +75,7 @@ impl Analyzer {
     /// # Errors
     /// Returns [`AnalyzeError::Source`] if file discovery fails or [`AnalyzeError::AstGrepRule`] if
     /// an overlay `ast_grep.rules_dir` cannot be loaded.
+    // rqcode:allow(excessive-tests-for-target)
     pub fn check_path(&self, root: &Path, config: &Config) -> Result<Report, AnalyzeError> {
         let sources = SourceTree::discover(root, &self.languages, &config.exclude)?;
         let overlay = if config.ast_grep.enabled
@@ -90,6 +91,7 @@ impl Analyzer {
 
     /// Parse an already-loaded `SourceTree` and run all active rules.
     #[must_use]
+    // rqcode:allow(excessive-tests-for-target)
     pub fn check_sources(&self, sources: &SourceTree, config: &Config) -> Report {
         self.check_sources_with_overlay(sources, config, &[])
     }
@@ -148,7 +150,7 @@ mod tests {
                 "src/lib.rs",
                 "src/lib.rs",
                 rust_language_spec(),
-                "pub struct Counter { value: usize }\nimpl Counter { pub fn new(value: usize) -> Self { Self { value } } pub fn inc(&mut self) { self.value += 1; } }\n#[test] fn inc_works() { let mut c = Counter::new(0); c.inc(); }\n",
+                "pub struct Counter { value: usize }\nimpl Counter { pub fn new(value: usize) -> Self { Self { value } } pub fn inc(&mut self) { self.value += 1; } pub fn value(&self) -> usize { self.value } }\n#[test] fn inc_works() { let mut c = Counter::new(0); c.inc(); assert_eq!(c.value(), 1); }\n",
             )],
         );
 

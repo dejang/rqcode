@@ -1,9 +1,11 @@
 mod cohesion;
+mod overtesting;
 
 pub use self::cohesion::{
     BarrelPolicyConfig, CohesionConfig, CrossingConfig, FeatureEnvyConfig, ModuleBoundaryConfig,
     TypeCohesionConfig,
 };
+pub use self::overtesting::{OvertestingConfig, OvertestingFlags};
 
 use crate::ast::similarity::{EligibilityConfig, SimilarityParams};
 use crate::diagnostic::Severity;
@@ -21,6 +23,8 @@ pub enum ConfigError {
     },
     #[error("failed to parse config TOML: {0}")]
     Parse(#[from] toml::de::Error),
+    #[error("invalid configuration: {0}")]
+    Invalid(String),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -30,6 +34,7 @@ pub struct Config {
     pub similarity: SimilarityConfig,
     pub cohesion: CohesionConfig,
     pub test_coupling: TestCouplingConfig,
+    pub overtesting: OvertestingConfig,
     pub ast_grep: AstGrepConfig,
     #[serde(skip)]
     base_dir: Option<PathBuf>,
@@ -42,6 +47,7 @@ impl Default for Config {
             similarity: SimilarityConfig::default(),
             cohesion: CohesionConfig::default(),
             test_coupling: TestCouplingConfig::default(),
+            overtesting: OvertestingConfig::default(),
             ast_grep: AstGrepConfig::default(),
             base_dir: None,
         }
@@ -70,7 +76,8 @@ impl Config {
     /// Load configuration from a specific TOML file path.
     ///
     /// # Errors
-    /// Returns [`ConfigError::Io`] if `path` cannot be read or [`ConfigError::Parse`] if the TOML is invalid.
+    /// Returns [`ConfigError::Io`] if `path` cannot be read, [`ConfigError::Parse`] if the TOML
+    /// is invalid, or [`ConfigError::Invalid`] if numeric bounds are invalid.
     pub fn load_file(path: &Path) -> Result<Self, ConfigError> {
         let content = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
             path: path.to_path_buf(),
@@ -90,9 +97,17 @@ impl Config {
     /// Parse configuration from a TOML string.
     ///
     /// # Errors
-    /// Returns [`ConfigError::Parse`] if `content` is not valid TOML matching [`Config`].
+    /// Returns [`ConfigError::Parse`] if `content` is not valid TOML matching [`Config`],
+    /// or [`ConfigError::Invalid`] if numeric configuration bounds are invalid.
     pub fn from_toml(content: &str) -> Result<Self, ConfigError> {
-        Ok(toml::from_str(content)?)
+        let config: Self = toml::from_str(content)?;
+        if !config.overtesting.has_valid_ratio() {
+            return Err(ConfigError::Invalid(format!(
+                "overtesting.max_tests_per_branch must be finite and > 0 (got {})",
+                config.overtesting.max_tests_per_branch
+            )));
+        }
+        Ok(config)
     }
 
     #[must_use]
@@ -395,6 +410,12 @@ mod tests {
             config.test_coupling.public_api_scope,
             PublicApiScope::BinaryOnly
         );
+        assert!(config.overtesting.enabled);
+        assert!(config.overtesting.flags.flag_assertion_free_test);
+        assert!(config.overtesting.flags.flag_trivial_test_target);
+        assert!(config.overtesting.flags.flag_excessive_tests_for_target);
+        assert_eq!(config.overtesting.max_trivial_nodes, 20);
+        assert_eq!(config.overtesting.min_excessive_tests, 8);
         assert!(config.ast_grep.enabled);
         assert!(config.ast_grep.builtin_rules);
         assert!(config.ast_grep.rules_dir.is_none());
@@ -462,6 +483,49 @@ mod tests {
         let cfg = Config::load_from_dir(temp.path()).expect("default load");
         assert_eq!(cfg.cohesion.min_external_modules, 2);
         assert!(cfg.test_coupling.enabled);
+        assert!(cfg.overtesting.enabled);
+        assert!((cfg.overtesting.max_tests_per_branch - 2.0).abs() < f64::EPSILON);
+        assert_eq!(cfg.overtesting.max_helper_depth, 4);
+        assert_eq!(cfg.overtesting.severity, Severity::Error);
+        assert_eq!(cfg.overtesting.advisory_severity, Severity::Warning);
         assert!(cfg.ast_grep.builtin_rules);
+    }
+
+    #[test]
+    fn parses_flattened_overtesting_flags_and_validates_ratio() {
+        let toml = r#"
+            [overtesting]
+            flag_assertion_free_test = false
+            flag_trivial_test_target = true
+            flag_excessive_tests_for_target = false
+            max_trivial_nodes = 15
+            min_excessive_tests = 6
+            max_tests_per_branch = 1.5
+            max_helper_depth = 3
+            severity = "warning"
+            advisory_severity = "error"
+        "#;
+        let cfg = Config::from_toml(toml).expect("valid overtesting config");
+        assert!(!cfg.overtesting.flags.flag_assertion_free_test);
+        assert!(cfg.overtesting.flags.flag_trivial_test_target);
+        assert!(!cfg.overtesting.flags.flag_excessive_tests_for_target);
+        assert_eq!(cfg.overtesting.max_trivial_nodes, 15);
+        assert_eq!(cfg.overtesting.min_excessive_tests, 6);
+        assert!((cfg.overtesting.max_tests_per_branch - 1.5).abs() < f64::EPSILON);
+        assert_eq!(cfg.overtesting.max_helper_depth, 3);
+        assert_eq!(cfg.overtesting.severity, Severity::Warning);
+        assert_eq!(cfg.overtesting.advisory_severity, Severity::Error);
+
+        let int_ratio = Config::from_toml("[overtesting]\nmax_tests_per_branch = 2\n")
+            .expect("integer ratio should parse as f64");
+        assert!((int_ratio.overtesting.max_tests_per_branch - 2.0).abs() < f64::EPSILON);
+
+        for bad in ["0.0", "-1.0", "nan", "inf"] {
+            let bad_toml = format!("[overtesting]\nmax_tests_per_branch = {bad}\n");
+            assert!(
+                matches!(Config::from_toml(&bad_toml), Err(ConfigError::Invalid(_))),
+                "expected invalid config error for max_tests_per_branch = {bad}"
+            );
+        }
     }
 }

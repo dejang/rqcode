@@ -123,12 +123,11 @@ impl<'a> SwiftExtractor<'a> {
             "class_declaration" => self.extract_class_like(node, decl_ctx),
             "protocol_declaration" => self.extract_protocol(node, decl_ctx),
             "function_declaration" => {
-                if let Some(mut func) =
+                if let Some(func) =
                     self.index
                         .build_free_function(node, in_test_context, self.file_role)
                 {
-                    func.conditional_guard = guard;
-                    self.out.functions.push(func);
+                    self.out.functions.push(func.with_conditional_guard(guard));
                 }
             }
             "property_declaration" if !in_test_context => self.collect_property_expr_idents(node),
@@ -304,24 +303,29 @@ impl<'a> SwiftExtractor<'a> {
                     self.extract_member_property(&member, ctx, guard, owner_fields.as_deref_mut());
                 }
                 "function_declaration" => {
-                    if let Some(mut func) = self.index.build_method(&member, ctx) {
-                        func.conditional_guard = guard;
-                        self.out.functions.push(func);
+                    if let Some(func) = self.index.build_method(&member, ctx) {
+                        self.out.functions.push(func.with_conditional_guard(guard));
                     }
                 }
                 "init_declaration" => {
-                    let mut func = self.index.build_lifecycle_method(&member, ctx, true);
-                    func.conditional_guard = guard;
+                    let func = self
+                        .index
+                        .build_lifecycle_method(&member, ctx, true)
+                        .with_conditional_guard(guard);
                     self.out.functions.push(func);
                 }
                 "deinit_declaration" => {
-                    let mut func = self.index.build_lifecycle_method(&member, ctx, false);
-                    func.conditional_guard = guard;
+                    let func = self
+                        .index
+                        .build_lifecycle_method(&member, ctx, false)
+                        .with_conditional_guard(guard);
                     self.out.functions.push(func);
                 }
                 "subscript_declaration" => {
-                    let mut func = self.index.build_subscript(&member, ctx);
-                    func.conditional_guard = guard;
+                    let func = self
+                        .index
+                        .build_subscript(&member, ctx)
+                        .with_conditional_guard(guard);
                     self.out.functions.push(func);
                 }
                 "class_declaration" => self.extract_class_like(&member, nested_ctx),
@@ -348,23 +352,21 @@ impl<'a> SwiftExtractor<'a> {
                     if !ctx.in_test_context {
                         syntax::collect_leaf_idents(computed, &mut self.out.top_level_idents);
                     }
-                } else if let Some(mut func) = self
+                } else if let Some(func) = self
                     .index
                     .build_computed_property(node, &binding, ctx, visibility)
                 {
-                    func.conditional_guard = guard;
-                    self.out.functions.push(func);
+                    self.out.functions.push(func.with_conditional_guard(guard));
                 }
                 continue;
             }
 
             if binding.observer_block.is_some()
-                && let Some(mut func) = self
+                && let Some(func) = self
                     .index
                     .build_property_observer(node, &binding, ctx, visibility, is_static)
             {
-                func.conditional_guard = guard;
-                self.out.functions.push(func);
+                self.out.functions.push(func.with_conditional_guard(guard));
             }
 
             if !ctx.in_test_context

@@ -247,7 +247,7 @@ impl<'a> MacroTokenScanner<'a> {
             return true;
         }
         if macro_name == "vec" {
-            RustBehavior::new(&mut self.data.behavior).classify_macro_invocation("vec", tt);
+            RustBehavior::new(&mut self.data.behavior).classify_macro("vec", tt, false);
             self.scan(tt);
             return true;
         }

@@ -57,6 +57,7 @@ pub struct IndexedFunc {
     pub resolved_return_type: Option<TypeId>,
     pub resolved_params: Vec<ResolvedParam>,
     pub resolved_constructions: Vec<TypeId>,
+    pub has_unresolved_constructions: bool,
     pub resolved_local_types: HashMap<String, TypeId>,
     pub resolved_call_receivers: Vec<Option<TypeId>>,
     pub resolved_callees: Vec<Option<FuncId>>,
@@ -71,6 +72,28 @@ impl IndexedFunc {
     #[must_use]
     pub fn display_name(&self) -> String {
         self.decl.display_name_with_sep(self.member_separator)
+    }
+
+    /// Whether this function returns its enclosing owner type (either via `Self` or its resolved `TypeId`).
+    #[must_use]
+    pub fn returns_owner_type(&self) -> bool {
+        self.decl.returns_self_type()
+            || (self.resolved_owner.is_some() && self.resolved_return_type == self.resolved_owner)
+    }
+
+    /// Whether this function is a language lifecycle constructor (e.g., `constructor`, Swift `init`),
+    /// excluding destructors (`deinit`) and instance lifecycle hooks (e.g., React `render`).
+    #[must_use]
+    pub fn is_lifecycle_constructor(&self) -> bool {
+        self.decl.is_lifecycle && !self.decl.has_self_receiver() && self.returns_owner_type()
+    }
+
+    /// Whether this function directly performs any completed assertion (excluding incomplete
+    /// assertion-builder calls like bare `expect(x)` whose `CallSite::is_assertion` flag only
+    /// separates test-framework plumbing from production calls).
+    #[must_use]
+    pub fn has_any_assertion(&self) -> bool {
+        !self.decl.behavior.assertion_outcomes.is_empty() || self.decl.coupling.assertions.has_any()
     }
 }
 
