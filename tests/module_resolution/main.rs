@@ -2,6 +2,7 @@
 mod support;
 
 mod rust_and_swift_manifests;
+mod strict_symbol_resolution;
 mod ts_packages;
 mod ts_rule_consumers;
 mod ts_tsconfig;
