@@ -10,6 +10,162 @@ valid:
     fn probe(rows: &[Row], wanted: u32) -> Option<&Row> {
         rows.iter().find(|row| row.id == wanted)
     }
+  - |
+    fn top_level_filtered_for(items: &[Item]) -> usize {
+        let mut total = 0;
+        for item in items.iter().filter(|i| i.ok) {
+            total += item.weight;
+        }
+        total
+    }
+  - |
+    fn parent_to_child_any(files: &[FileAst]) -> usize {
+        let mut count = 0;
+        for file in files {
+            if file.module_decls.iter().any(|d| !d.in_test_module) {
+                count += 1;
+            }
+        }
+        count
+    }
+  - |
+    fn parent_to_child_manual_break(files: &[FileAst]) -> usize {
+        let mut count = 0;
+        for file in files {
+            for decl in &file.module_decls {
+                if !decl.in_test_module {
+                    count += 1;
+                    break;
+                }
+            }
+        }
+        count
+    }
+  - |
+    fn parent_to_child_enumerate_filter(files: &[FileAst]) -> usize {
+        let mut count = 0;
+        for (_idx, file) in files.iter().enumerate() {
+            for decl in file.module_decls.iter().filter(|d| !d.in_test_module) {
+                count += decl.name.len();
+            }
+        }
+        count
+    }
+  - |
+    fn parent_to_child_ref_binding(items: &[&Item]) -> usize {
+        let mut count = 0;
+        for &item in items {
+            if item.children.iter().any(|c| c.ok) {
+                count += 1;
+            }
+        }
+        count
+    }
+  - |
+    fn indexed_bucket_filter(funcs: &[Func], by_id: &HashMap<u32, Vec<Caller>>) -> usize {
+        let mut total = 0;
+        for func in funcs {
+            let Some(callers) = by_id.get(&func.id) else {
+                continue;
+            };
+            total += callers.iter().filter(|c| c.external).count();
+        }
+        total
+    }
+  - |
+    fn bfs_adjacency_lookup(
+        queue: &mut VecDeque<u32>,
+        adj: &HashMap<u32, Vec<u32>>,
+        target: u32,
+    ) -> bool {
+        while let Some(cur) = queue.pop_front() {
+            if let Some(nexts) = adj.get(&cur) {
+                for &next in nexts {
+                    if next == target {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+  - |
+    fn fixed_point_loop_invariant_filter(files: &[FileAst], rust_id: u32) {
+        let mut rounds = 0;
+        loop {
+            for file in files.iter().filter(|f| f.language == rust_id) {
+                rounds += file.module_decls.len();
+            }
+            if rounds > 0 {
+                break;
+            }
+        }
+    }
+  - |
+    fn non_search_nested_pairs(xs: &[u32], ys: &[u32]) -> Vec<(u32, u32)> {
+        let mut pairs = Vec::new();
+        for x in xs {
+            for y in ys {
+                pairs.push((*x, *y));
+            }
+        }
+        pairs
+    }
+  - |
+    struct SetBuilder { items: Vec<u32> }
+    impl SetBuilder {
+        fn build(&self) -> bool {
+            self.items.iter().any(|x| *x == 0)
+        }
+    }
+    struct ItemBuilder;
+    impl ItemBuilder {
+        fn build(&self) -> u32 { 1 }
+    }
+    fn probe(builders: &[ItemBuilder]) {
+        for b in builders {
+            let _ = b.build();
+        }
+    }
+  - |
+    enum Node {
+        Leaf(Vec<u8>),
+        Branch(Vec<Node>),
+    }
+    fn check(node: &Node, byte: u8) -> bool {
+        match node {
+            Node::Leaf(xs) => xs.iter().any(|&b| b == byte),
+            Node::Branch(children) => {
+                for child in children {
+                    if !check(child, byte) {
+                        return false;
+                    }
+                }
+                true
+            }
+        }
+    }
+  - |
+    #[test]
+    fn standalone_test_scan() {
+        let rows = [1, 2, 3];
+        for r in &rows {
+            let _ = rows.iter().find(|x| *x == r);
+        }
+    }
+  - |
+    #[cfg(test)]
+    mod tests {
+        fn helper_in_test_mod(rows: &[Row], others: &[Row]) {
+            for row in rows {
+                for other in others {
+                    if other.id == row.id {
+                        break;
+                    }
+                }
+            }
+        }
+    }
 invalid:
   - |
     fn probe(rows: &[Row], others: &[Row]) {
@@ -22,6 +178,210 @@ invalid:
         while let Some(row) = rows.first() {
             let _ = others.iter().position(|other| other.id == row.id);
         }
+    }
+  - |
+    fn probe_rposition(rows: &[Row], others: &[Row]) {
+        for row in rows {
+            let _ = others.iter().rposition(|other| other.id == row.id);
+        }
+    }
+  - |
+    fn probe_any(rows: &[Row], others: &[Row]) {
+        for row in rows {
+            let _ = others.iter().any(|other| other.id == row.id);
+        }
+    }
+  - |
+    fn probe_all_in_loop(rows: &[Row], others: &[Row]) {
+        let mut i = 0;
+        loop {
+            if i >= rows.len() {
+                break;
+            }
+            let _ = others.iter().all(|other| other.id != rows[i].id);
+            i += 1;
+        }
+    }
+  - |
+    fn probe_into_iter_find(rows: &[Row], others: Vec<Row>) {
+        for row in rows {
+            let _ = others.clone().into_iter().find(|other| other.id == row.id);
+        }
+    }
+  - |
+    fn probe_into_iter_position(rows: &[Row], others: Vec<Row>) {
+        for row in rows {
+            let _ = others.clone().into_iter().position(|other| other.id == row.id);
+        }
+    }
+  - |
+    fn probe_into_iter_rposition(rows: &[Row], others: Vec<Row>) {
+        for row in rows {
+            let _ = others.clone().into_iter().rposition(|other| other.id == row.id);
+        }
+    }
+  - |
+    fn probe_into_iter_any(rows: &[Row], others: Vec<Row>) {
+        for row in rows {
+            let _ = others.clone().into_iter().any(|other| other.id == row.id);
+        }
+    }
+  - |
+    fn probe_into_iter_all(rows: &[Row], others: Vec<Row>) {
+        for row in rows {
+            let _ = others.clone().into_iter().all(|other| other.id != row.id);
+        }
+    }
+  - |
+    fn manual_scan_break(rows: &[Row], others: &[Row]) -> bool {
+        let mut found = false;
+        for row in rows {
+            for other in others {
+                if other.id == row.id {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        found
+    }
+  - |
+    fn manual_scan_continue_break(rows: &[Row], others: &[Row]) -> bool {
+        let mut found = false;
+        for row in rows {
+            for other in others {
+                if other.id != row.id {
+                    continue;
+                }
+                found = true;
+                break;
+            }
+        }
+        found
+    }
+  - |
+    fn manual_scan_return<'a>(rows: &[Row], others: &'a [Row]) -> Option<&'a Row> {
+        for row in rows {
+            for other in &others {
+                if other.id == row.id {
+                    return Some(other);
+                }
+            }
+        }
+        None
+    }
+  - |
+    impl Matcher {
+        fn manual_scan_self_field(&self, rows: &[Row]) {
+            for row in rows {
+                for other in self.others.iter() {
+                    if other.id == row.id {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+  - |
+    fn while_outer_manual_scan_break(mut iter: std::slice::Iter<'_, Row>, others: &[Row]) {
+        while let Some(row) = iter.next() {
+            for other in others {
+                if other.id == row.id {
+                    break;
+                }
+            }
+        }
+    }
+  - |
+    fn loop_outer_manual_scan_return<'a>(rows: &[Row], others: &'a [Row]) -> Option<&'a Row> {
+        let mut i = 0;
+        loop {
+            if i >= rows.len() {
+                break;
+            }
+            for other in others {
+                if other.id == rows[i].id {
+                    return Some(other);
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+  - |
+    fn filtered_for_loop(rows: &[Row], others: &[Row]) -> usize {
+        let mut hits = 0;
+        for row in rows {
+            for other in others.iter().filter(|o| o.id == row.id) {
+                hits += other.weight;
+            }
+        }
+        hits
+    }
+  - |
+    fn filtered_count(rows: &[Row], others: &[Row]) -> usize {
+        let mut total = 0;
+        for row in rows {
+            let n = others.iter().filter(|o| o.id == row.id).count();
+            total += n;
+        }
+        total
+    }
+  - |
+    fn filtered_into_iter_next(rows: &[Row], others: Vec<Row>) {
+        for row in rows {
+            let _hit = others.clone().into_iter().filter(|o| o.id == row.id).next();
+        }
+    }
+  - |
+    fn bypass_local_alias_to_outer(rows: &[Row], others: &[Row]) -> bool {
+        for row in rows {
+            let target = &others;
+            if target.iter().any(|o| o.id == row.id) {
+                return true;
+            }
+        }
+        false
+    }
+  - |
+    fn nested_outer_child_scan(groups: &[Group], queries: &[Query]) -> usize {
+        let mut hits = 0;
+        for g in groups {
+            for q in queries {
+                if g.items.iter().any(|x| x.id == q.id) {
+                    hits += 1;
+                }
+            }
+        }
+        hits
+    }
+  - |
+    fn loop_mutated_index_filter(rows: &[Row], others: &[Row]) -> usize {
+        let mut i = 0;
+        let mut hits = 0;
+        loop {
+            if i >= rows.len() {
+                break;
+            }
+            for other in others.iter().filter(|o| o.id == rows[i].id) {
+                hits += other.weight;
+            }
+            i += 1;
+        }
+        hits
+    }
+  - |
+    fn loop_let_bound_filter(mut iter: std::slice::Iter<'_, Row>, others: &[Row]) -> usize {
+        let mut hits = 0;
+        loop {
+            let Some(row) = iter.next() else {
+                break;
+            };
+            for other in others.iter().filter(|o| o.id == row.id) {
+                hits += other.weight;
+            }
+        }
+        hits
     }
   - |
     fn feature_dimension(names: &[String], target: &str) -> Option<usize> {

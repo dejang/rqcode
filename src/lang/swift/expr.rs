@@ -180,7 +180,12 @@ impl<'b> SwiftBodyContext<'b> {
                             ExprOrigin::of_type(Some(TypeRef::Named(ty)))
                         },
                     ),
-                    _ => ExprOrigin::default(),
+                    _ => self
+                        .infer_expr_origin(&target, shadowed)
+                        .into_call_receiver()
+                        .map_or_else(ExprOrigin::default, |recv| {
+                            ExprOrigin::of_call(Some(recv), member, CallKind::Method)
+                        }),
                 }
             }
             _ => ExprOrigin::default(),

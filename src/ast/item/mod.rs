@@ -221,6 +221,13 @@ pub enum CallReceiver {
         base: Box<Self>,
         fields: Vec<String>,
     },
+    /// Return value of an intermediate call expression in a fluent chain
+    /// (e.g., `Builder::new().with_x().run()`, `new Builder().withX().verify()`).
+    CallResult {
+        receiver: Option<Box<Self>>,
+        callee: String,
+        kind: CallKind,
+    },
 }
 
 impl CallReceiver {
@@ -248,12 +255,23 @@ impl CallReceiver {
         }
     }
 
+    /// Construct a call-result receiver representing an intermediate call in a chain.
+    #[must_use]
+    pub fn call_result(receiver: Option<Self>, callee: String, kind: CallKind) -> Self {
+        Self::CallResult {
+            receiver: receiver.map(Box::new),
+            callee,
+            kind,
+        }
+    }
+
     /// Returns the root named identifier or path if this receiver is rooted at [`Self::Named`].
     #[must_use]
     pub fn root_named(&self) -> Option<&str> {
         match self {
             Self::Named(name) => Some(name.as_str()),
             Self::FieldPath { base, .. } => base.root_named(),
+            Self::CallResult { receiver, .. } => receiver.as_deref().and_then(Self::root_named),
             Self::SelfInstance | Self::SelfType | Self::Module(_) => None,
         }
     }
@@ -264,7 +282,7 @@ impl CallReceiver {
         match self {
             Self::SelfInstance | Self::SelfType => true,
             Self::FieldPath { base, .. } => base.is_self_rooted(),
-            Self::Named(_) | Self::Module(_) => false,
+            Self::CallResult { .. } | Self::Named(_) | Self::Module(_) => false,
         }
     }
 }
@@ -319,6 +337,15 @@ pub struct FieldInit {
     pub span: Span,
 }
 
+/// Calling convention / ABI boundary for a function declaration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum FunctionAbi {
+    #[default]
+    Native,
+    /// Explicit foreign-ABI boundary declaration (e.g., `extern "C"`, `@_cdecl`).
+    Extern,
+}
+
 /// Semantic role of a function/method within a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum FunctionRole {
@@ -362,6 +389,7 @@ pub struct FunctionDecl {
     pub export_binding: ExportBinding,
     /// Language-defined lifecycle hook (e.g., TypeScript `constructor`, Swift `init`/`deinit`).
     pub is_lifecycle: bool,
+    pub abi: FunctionAbi,
     pub role: FunctionRole,
     pub conditional_guard: ConditionalGuard,
     pub params: Vec<ParamDecl>,
@@ -373,6 +401,8 @@ pub struct FunctionDecl {
     pub local_bindings: Vec<LocalBinding>,
     pub field_inits: Vec<FieldInit>,
     pub referenced_idents: Vec<String>,
+    /// Sorted, deduplicated subset of `referenced_idents` that appeared two or more times in the body.
+    pub repeated_referenced_idents: Vec<String>,
     pub scoped_ident_refs: Vec<String>,
     pub coupling: FunctionCouplingFacts,
     pub behavior: FunctionBehaviorFacts,
@@ -396,8 +426,23 @@ impl FunctionDecl {
     }
 
     #[must_use]
+    pub const fn is_extern_abi(&self) -> bool {
+        matches!(self.abi, FunctionAbi::Extern)
+    }
+
+    #[must_use]
     pub const fn with_conditional_guard(mut self, guard: ConditionalGuard) -> Self {
         self.conditional_guard = guard;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_extern_abi(mut self, is_extern_abi: bool) -> Self {
+        self.abi = if is_extern_abi {
+            FunctionAbi::Extern
+        } else {
+            FunctionAbi::Native
+        };
         self
     }
 

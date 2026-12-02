@@ -1,7 +1,8 @@
 use rqcode::ast::codebase::Codebase;
 use rqcode::ast::item::{
-    ConditionalGuard, ExportBinding, ExportOrigin, FieldDecl, FieldInit, FunctionCouplingFacts,
-    FunctionDecl, FunctionRole, SubclassPolicy, TypeDecl, TypeKind, TypeRef, Visibility,
+    ConditionalGuard, ExportBinding, ExportOrigin, FieldDecl, FieldInit, FunctionAbi,
+    FunctionCouplingFacts, FunctionDecl, FunctionRole, SubclassPolicy, TypeDecl, TypeKind, TypeRef,
+    Visibility,
 };
 use rqcode::ast::similarity::NormalizedTree;
 use rqcode::ast::{BarrelKind, FileAst, FileRole, ModulePath, SyntaxTree};
@@ -41,6 +42,7 @@ fn non_rust_language_uses_generic_field_init_noun_in_test_coupling() {
         member_separator: ts_spec.member_separator(),
         role: FileRole::Module,
         barrel_kind: BarrelKind::None,
+        has_opaque_surface: false,
         module_decls: Vec::new(),
         imports: Vec::new(),
         exports: Vec::new(),
@@ -77,6 +79,7 @@ fn non_rust_language_uses_generic_field_init_noun_in_test_coupling() {
             explicit_visibility: false,
             export_binding: ExportBinding::Standard,
             is_lifecycle: false,
+            abi: FunctionAbi::Native,
             role: FunctionRole::Test,
             conditional_guard: ConditionalGuard::None,
             params: Vec::new(),
@@ -92,6 +95,7 @@ fn non_rust_language_uses_generic_field_init_noun_in_test_coupling() {
                 span: Span::new("src/vault.ts", 6, 5, 6, 20),
             }],
             referenced_idents: Vec::new(),
+            repeated_referenced_idents: Vec::new(),
             scoped_ident_refs: Vec::new(),
             coupling: FunctionCouplingFacts::default(),
             behavior: rqcode::ast::item::FunctionBehaviorFacts::default(),

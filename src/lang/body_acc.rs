@@ -1,7 +1,7 @@
 use crate::ast::item::{
     CallKind, CallReceiver, CallSite, ConditionalGuard, ExportBinding, FieldAccess, FieldInit,
-    FunctionBehaviorFacts, FunctionCouplingFacts, FunctionDecl, FunctionRole, LocalBinding,
-    NumericValue, ParamAccess, ParamDecl, TypeRef, Visibility,
+    FunctionAbi, FunctionBehaviorFacts, FunctionCouplingFacts, FunctionDecl, FunctionRole,
+    LocalBinding, NumericValue, ParamAccess, ParamDecl, TypeRef, Visibility,
 };
 use crate::ast::similarity::NormalizedTree;
 use crate::ast::{LanguageSpec, SyntaxTree};
@@ -289,6 +289,7 @@ pub(crate) struct ExtractedBody {
     local_bindings: Vec<LocalBinding>,
     field_inits: Vec<FieldInit>,
     referenced_idents: Vec<String>,
+    repeated_referenced_idents: Vec<String>,
     scoped_ident_refs: Vec<String>,
     coupling: FunctionCouplingFacts,
     behavior: FunctionBehaviorFacts,
@@ -306,6 +307,7 @@ impl ExtractedBody {
             explicit_visibility: header.explicit_visibility,
             export_binding: header.export_binding,
             is_lifecycle: header.is_lifecycle,
+            abi: FunctionAbi::Native,
             role: header.role,
             conditional_guard: ConditionalGuard::None,
             params: header.params,
@@ -317,6 +319,7 @@ impl ExtractedBody {
             local_bindings: self.local_bindings,
             field_inits: self.field_inits,
             referenced_idents: self.referenced_idents,
+            repeated_referenced_idents: self.repeated_referenced_idents,
             scoped_ident_refs: self.scoped_ident_refs,
             coupling: self.coupling,
             behavior: self.behavior,
@@ -477,6 +480,11 @@ impl BodyAccumulator {
         self.out.constructed_types.sort_unstable();
         self.out.constructed_types.dedup();
         self.out.referenced_idents.sort_unstable();
+        for pair in self.out.referenced_idents.windows(2) {
+            if pair[0] == pair[1] && self.out.repeated_referenced_idents.last() != Some(&pair[0]) {
+                self.out.repeated_referenced_idents.push(pair[0].clone());
+            }
+        }
         self.out.referenced_idents.dedup();
         self.out.scoped_ident_refs.sort_unstable();
         self.out.scoped_ident_refs.dedup();

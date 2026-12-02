@@ -1,8 +1,8 @@
 use rqcode::ast::codebase::Codebase;
 use rqcode::ast::item::{
-    ConditionalGuard, ExportBinding, ExportDecl, ExportOrigin, FunctionCouplingFacts, FunctionDecl,
-    FunctionRole, ImportDecl, ImportKind, ImportOrigin, ImportTargetScope, ParamAccess, ParamDecl,
-    SubclassPolicy, TypeDecl, TypeKind, TypeRef, Visibility,
+    ConditionalGuard, ExportBinding, ExportDecl, ExportOrigin, FunctionAbi, FunctionCouplingFacts,
+    FunctionDecl, FunctionRole, ImportDecl, ImportKind, ImportOrigin, ImportTargetScope,
+    ParamAccess, ParamDecl, SubclassPolicy, TypeDecl, TypeKind, TypeRef, Visibility,
 };
 use rqcode::ast::similarity::NormalizedTree;
 use rqcode::ast::{BarrelKind, FileAst, FileRole, ModulePath, SyntaxTree};
@@ -47,6 +47,7 @@ fn make_fn_with_param(
         explicit_visibility: false,
         export_binding: ExportBinding::Standard,
         is_lifecycle: false,
+        abi: FunctionAbi::Native,
         role: FunctionRole::Production,
         conditional_guard: ConditionalGuard::None,
         params: vec![ParamDecl {
@@ -62,6 +63,7 @@ fn make_fn_with_param(
         local_bindings: Vec::new(),
         field_inits: Vec::new(),
         referenced_idents: Vec::new(),
+        repeated_referenced_idents: Vec::new(),
         scoped_ident_refs: Vec::new(),
         coupling: FunctionCouplingFacts::default(),
         behavior: rqcode::ast::item::FunctionBehaviorFacts::default(),
@@ -97,6 +99,7 @@ fn make_file(rel: &str, module: &[&str], sep: &'static str) -> (SyntaxTree, File
         member_separator: sep,
         role: FileRole::Module,
         barrel_kind: BarrelKind::None,
+        has_opaque_surface: false,
         module_decls: Vec::new(),
         imports: Vec::new(),
         exports: Vec::new(),

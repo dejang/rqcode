@@ -338,7 +338,11 @@ impl<'a> TypeResolver<'a> {
             });
         }
 
-        if let Some(decl) = file.module_decls.iter().find(|d| d.name == *first) {
+        if let Some(decl) = file
+            .module_decls
+            .iter()
+            .find(|d| d.name == *first && (ctx.in_test || !d.in_test_module))
+        {
             let target = decl
                 .resolved_module
                 .clone()

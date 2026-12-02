@@ -7,7 +7,7 @@ rule:
     - kind: inner_attribute_item
       has:
         kind: attribute
-        regex: '^(allow|expect)\('
+        regex: '^(allow|expect)\([^)]*clippy::'
         stopBy: end
     - kind: attribute_item
       all:

@@ -4,17 +4,11 @@ use crate::lang::common::{
     is_comment_kind, parse_numeric_literal, unquote_string_literal, unwrap_parenthesized,
 };
 
-/// Returns `true` if `macro_base` is a Rust assertion macro (`assert`, `assert_eq`, etc.).
+/// Returns `true` if `macro_base` is a Rust assertion macro (`assert`, `assert_eq`, `assert_*`, etc.).
 pub(super) fn is_assert_macro(macro_base: &str) -> bool {
-    matches!(
-        macro_base,
-        "assert"
-            | "assert_eq"
-            | "assert_ne"
-            | "debug_assert"
-            | "debug_assert_eq"
-            | "debug_assert_ne"
-    )
+    matches!(macro_base, "assert" | "debug_assert")
+        || macro_base.starts_with("assert_")
+        || macro_base.starts_with("debug_assert_")
 }
 
 /// Returns `true` if `callee` is an assertion-only predicate method inside an assertion macro.
@@ -158,7 +152,7 @@ impl<'a> RustBehavior<'a> {
         }
     }
 
-    /// Classify a Rust macro invocation (`assert!`, `assert_eq!`, `assert_ne!`, `panic!`, `vec!`)
+    /// Classify a Rust macro invocation (`assert!`, `assert_eq!`, `assert_*!`, `panic!`, `vec!`)
     /// into behavioral facts.
     pub(super) fn classify_macro(&mut self, base: &str, tt: &TsNode<'_>, allow_abort: bool) {
         match base {
@@ -169,8 +163,13 @@ impl<'a> RustBehavior<'a> {
                 self.facts.record_assertion(AssertionOutcome::Inequality);
             }
             "assert" | "debug_assert" => self.record_assert_token_tree(tt),
-            "panic" | "unreachable" if allow_abort => {
+            b if b.starts_with("assert_") || b.starts_with("debug_assert_") => {
                 self.facts.record_assertion(AssertionOutcome::Other);
+            }
+            "panic" | "unreachable" => {
+                if allow_abort {
+                    self.facts.record_assertion(AssertionOutcome::Other);
+                }
             }
             "vec" => {
                 let inner_has_tokens = tt.children().any(|c| {
@@ -179,7 +178,12 @@ impl<'a> RustBehavior<'a> {
                 });
                 self.facts.record_collection(!inner_has_tokens);
             }
-            _ => {}
+            "format" | "format_args" | "println" | "eprintln" | "print" | "eprint" | "write"
+            | "writeln" | "dbg" | "concat" | "stringify" | "include_str" | "include_bytes"
+            | "include" | "env" | "option_env" | "file" | "line" | "column" | "module_path"
+            | "cfg" | "matches" | "todo" | "unimplemented" | "compile_error" | "pin"
+            | "thread_local" | "bytes" | "bstr" | "" => {}
+            _ => self.facts.mark_opaque_assertion_site(),
         }
     }
 
@@ -193,7 +197,6 @@ impl<'a> RustBehavior<'a> {
             self.facts.record_assertion(AssertionOutcome::Other);
             return;
         }
-
         let matches_tt = if cond.len() == 3
             && cond[0].kind() == "identifier"
             && cond[0].text() == "matches"
@@ -206,21 +209,19 @@ impl<'a> RustBehavior<'a> {
             && cond[cond.len() - 2].text() == "!"
             && cond[cond.len() - 3].kind() == "identifier"
             && cond[cond.len() - 3].text() == "matches"
-            && {
-                let prefix = &cond[..cond.len() - 3];
-                let trimmed = if prefix.first().is_some_and(|t| t.text() == "::") {
-                    &prefix[1..]
-                } else {
-                    prefix
-                };
-                !trimmed.is_empty()
-                    && trimmed.len() % 2 == 0
-                    && trimmed
-                        .chunks_exact(2)
-                        .all(|pair| pair[0].kind() == "identifier" && pair[1].text() == "::")
-            }
         {
-            Some(&cond[cond.len() - 1])
+            let prefix = &cond[..cond.len() - 3];
+            let trimmed = if prefix.first().is_some_and(|t| t.text() == "::") {
+                &prefix[1..]
+            } else {
+                prefix
+            };
+            (!trimmed.is_empty()
+                && trimmed.len() % 2 == 0
+                && trimmed
+                    .chunks_exact(2)
+                    .all(|pair| pair[0].kind() == "identifier" && pair[1].text() == "::"))
+            .then(|| &cond[cond.len() - 1])
         } else {
             None
         };
@@ -228,48 +229,39 @@ impl<'a> RustBehavior<'a> {
             self.record_matches_pattern(tt_node);
             return;
         }
-
         for tok in cond {
-            match tok.text().as_ref() {
-                "==" => {
-                    self.facts.record_assertion(AssertionOutcome::Equality);
-                    return;
-                }
-                "!=" => {
-                    self.facts.record_assertion(AssertionOutcome::Inequality);
-                    return;
-                }
-                "<" | "<=" | ">" | ">=" => {
-                    self.facts.record_assertion(AssertionOutcome::Comparison);
-                    return;
-                }
-                _ => {}
+            let outcome = match tok.text().as_ref() {
+                "==" => Some(AssertionOutcome::Equality),
+                "!=" => Some(AssertionOutcome::Inequality),
+                "<" | "<=" | ">" | ">=" => Some(AssertionOutcome::Comparison),
+                _ => None,
+            };
+            if let Some(o) = outcome {
+                self.facts.record_assertion(o);
+                return;
             }
         }
-
         if cond[0].text() == "!" {
             self.facts.record_assertion(AssertionOutcome::Falsy);
             return;
         }
-
-        if cond.len() >= 3 && cond[cond.len() - 1].kind() == "token_tree" {
-            let method = cond[cond.len() - 2].text();
-            if cond[cond.len() - 3].text() == "." {
-                let matched = match method.as_ref() {
-                    "is_ok" => Some(AssertionOutcome::OkResult),
-                    "is_err" => Some(AssertionOutcome::ErrResult),
-                    "is_some" => Some(AssertionOutcome::NonNullCheck),
-                    "is_none" => Some(AssertionOutcome::NullCheck),
-                    "contains" => Some(AssertionOutcome::Contains),
-                    _ => None,
-                };
-                if let Some(outcome) = matched {
-                    self.facts.record_assertion(outcome);
-                    return;
-                }
+        if cond.len() >= 3
+            && cond[cond.len() - 1].kind() == "token_tree"
+            && cond[cond.len() - 3].text() == "."
+        {
+            let matched = match cond[cond.len() - 2].text().as_ref() {
+                "is_ok" => Some(AssertionOutcome::OkResult),
+                "is_err" => Some(AssertionOutcome::ErrResult),
+                "is_some" => Some(AssertionOutcome::NonNullCheck),
+                "is_none" => Some(AssertionOutcome::NullCheck),
+                "contains" => Some(AssertionOutcome::Contains),
+                _ => None,
+            };
+            if let Some(outcome) = matched {
+                self.facts.record_assertion(outcome);
+                return;
             }
         }
-
         self.facts.record_assertion(AssertionOutcome::Truthy);
     }
 
@@ -347,15 +339,13 @@ fn drop_turbofish<'a>(tokens: &[TsNode<'a>]) -> Vec<TsNode<'a>> {
     let mut out: Vec<TsNode<'_>> = Vec::with_capacity(tokens.len());
     let mut i = 0;
     while i < tokens.len() {
-        let text = tokens[i].text();
-        if text == "<" {
+        if tokens[i].text() == "<" {
             let is_turbofish = out.last().is_some_and(|prev| prev.text() == "::");
             let mut depth = 1usize;
             let mut j = i + 1;
             let mut valid_qual = !is_turbofish;
             while j < tokens.len() && depth > 0 {
-                let t = tokens[j].text();
-                match t.as_ref() {
+                match tokens[j].text().as_ref() {
                     "<" => depth += 1,
                     ">" => depth -= 1,
                     ">>" => depth = depth.saturating_sub(2),
@@ -432,28 +422,23 @@ fn parse_should_panic_meta(meta: &str) -> Option<AssertionOutcome> {
     if path.rsplit("::").next() != Some("should_panic") {
         return None;
     }
-
     if let Some(after_eq) = rest.strip_prefix('=') {
         return Some(AssertionOutcome::Throws(
             extract_rust_string_literal(after_eq.trim()).map(unquote_rust_string),
         ));
     }
-
-    if let Some(inner) = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')')) {
-        let trimmed_inner = inner.trim();
-        if let Some(after_key) = trimmed_inner.strip_prefix("expected")
-            && after_key
-                .chars()
-                .next()
-                .is_some_and(|c| c.is_whitespace() || c == '=')
-            && let Some(after_eq) = after_key.trim_start().strip_prefix('=')
-        {
-            return Some(AssertionOutcome::Throws(
-                extract_rust_string_literal(after_eq.trim()).map(unquote_rust_string),
-            ));
-        }
+    if let Some(inner) = rest.strip_prefix('(').and_then(|s| s.strip_suffix(')'))
+        && let Some(after_key) = inner.trim().strip_prefix("expected")
+        && after_key
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_whitespace() || c == '=')
+        && let Some(after_eq) = after_key.trim_start().strip_prefix('=')
+    {
+        return Some(AssertionOutcome::Throws(
+            extract_rust_string_literal(after_eq.trim()).map(unquote_rust_string),
+        ));
     }
-
     Some(AssertionOutcome::Throws(None))
 }
 
@@ -490,17 +475,20 @@ mod tests {
 
     #[test]
     fn should_panic_parser_handles_variants_and_rejects_lint_attrs() {
-        let attrs = vec![
-            "#[should_panic]".to_string(),
-            "#[should_panic(expected = \"boom\")]".to_string(),
-            "#[should_panic(expected = r#\"raw boom\"#)]".to_string(),
-            "#[should_panic = \"meta value\"]".to_string(),
-            "#[cfg_attr(test, should_panic(expected = \"gated\"))]".to_string(),
-            "#[cfg_attr(test, allow(dead_code), should_panic(expected = \"second\"))]".to_string(),
-            "#[cfg_attr(test, should_panic, allow(dead_code))]".to_string(),
-            "#[allow(clippy::should_panic_without_expect)]".to_string(),
-            "#[doc = \"should_panic example\"]".to_string(),
-        ];
+        let attrs: Vec<String> = [
+            "#[should_panic]",
+            "#[should_panic(expected = \"boom\")]",
+            "#[should_panic(expected = r#\"raw boom\"#)]",
+            "#[should_panic = \"meta value\"]",
+            "#[cfg_attr(test, should_panic(expected = \"gated\"))]",
+            "#[cfg_attr(test, allow(dead_code), should_panic(expected = \"second\"))]",
+            "#[cfg_attr(test, should_panic, allow(dead_code))]",
+            "#[allow(clippy::should_panic_without_expect)]",
+            "#[doc = \"should_panic example\"]",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
         let mut facts = FunctionBehaviorFacts::default();
         RustBehavior::new(&mut facts).extract_should_panic_outcomes(&attrs);
         let expected = [

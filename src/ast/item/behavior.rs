@@ -171,6 +171,9 @@ pub struct FunctionBehaviorFacts {
     pub domain_symbols: Vec<String>,
     /// Whether the body contains a syntactic loop construct.
     pub has_loop: bool,
+    /// Whether the body contains an opaque invocation (e.g., an unexpanded non-data macro)
+    /// whose expansion could perform assertions not statically visible without macro expansion.
+    pub has_opaque_assertion_site: bool,
 }
 
 impl FunctionBehaviorFacts {
@@ -226,6 +229,10 @@ impl FunctionBehaviorFacts {
         self.has_loop = true;
     }
 
+    pub const fn mark_opaque_assertion_site(&mut self) {
+        self.has_opaque_assertion_site = true;
+    }
+
     pub fn extend(&mut self, other: Self) {
         self.boundary_literals.extend(other.boundary_literals);
         self.numeric_literals.extend(other.numeric_literals);
@@ -234,6 +241,7 @@ impl FunctionBehaviorFacts {
         self.assertion_outcomes.extend(other.assertion_outcomes);
         self.domain_symbols.extend(other.domain_symbols);
         self.has_loop |= other.has_loop;
+        self.has_opaque_assertion_site |= other.has_opaque_assertion_site;
     }
 
     pub fn finish(&mut self) {

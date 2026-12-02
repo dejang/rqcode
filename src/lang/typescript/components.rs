@@ -233,6 +233,56 @@ pub(super) fn is_type_only_export(node: &TsNode<'_>) -> bool {
             .is_some_and(|decl| decl.kind() == "type_alias_declaration")
 }
 
+/// Detect `CommonJS` dynamic export expressions (`module.exports = ...`, `exports[...] = ...`,
+/// `Object.assign(exports, ...)`) whose re-export surface cannot be statically enumerated.
+pub(super) fn is_dynamic_export_expr(node: &TsNode<'_>) -> bool {
+    match node.kind().as_ref() {
+        "assignment_expression" => node.field("left").is_some_and(|lhs| {
+            is_exports_target(&lhs)
+                || (matches!(
+                    lhs.kind().as_ref(),
+                    "member_expression" | "subscript_expression"
+                ) && lhs.field("object").is_some_and(|o| is_exports_target(&o)))
+        }),
+        "call_expression" => {
+            let Some(func) = node.field("function") else {
+                return false;
+            };
+            let is_obj_mut = func.kind() == "member_expression"
+                && func
+                    .field("object")
+                    .is_some_and(|o| o.kind() == "identifier" && o.text().trim() == "Object")
+                && func.field("property").is_some_and(|p| {
+                    matches!(
+                        p.text().trim(),
+                        "assign" | "defineProperty" | "defineProperties"
+                    )
+                });
+            is_obj_mut
+                && node.field("arguments").is_some_and(|args| {
+                    args.children()
+                        .find(|c| c.is_named() && !is_comment_kind(c.kind().as_ref()))
+                        .is_some_and(|first| is_exports_target(&first))
+                })
+        }
+        _ => false,
+    }
+}
+
+fn is_exports_target(node: &TsNode<'_>) -> bool {
+    match node.kind().as_ref() {
+        "identifier" => node.text().trim() == "exports",
+        "member_expression" => {
+            node.field("object")
+                .is_some_and(|o| o.kind() == "identifier" && o.text().trim() == "module")
+                && node
+                    .field("property")
+                    .is_some_and(|p| p.text().trim() == "exports")
+        }
+        _ => false,
+    }
+}
+
 /// Reclassify a CRA-style `src/index.ts(x)` with no exports and top-level side effects
 /// from [`FileRole::LibraryRoot`] to [`FileRole::BinaryEntrypoint`].
 pub(super) fn finalize_file_role(

@@ -1,3 +1,4 @@
+use super::manifest::is_cfg_test_attr;
 use super::{RustConventions, TsNode};
 use crate::ast::item::{
     CallReceiver, ImportOrigin, InterfaceImplRole, ModuleDecl, ParamAccess, ParamDecl, TypeRef,
@@ -448,14 +449,11 @@ pub(super) fn collect_top_level_mods(
     let (mut mods, mut external_mods) = (Vec::new(), HashSet::new());
     let (mut pending_cfg_test, mut pending_path) = (false, None);
     let is_flat = is_flat_integration_test(tree.relative_path(), conventions);
-    let mut compact = String::new();
     for child in root.children() {
         match child.kind().as_ref() {
             "attribute_item" => {
                 let raw = child.text();
-                compact.clear();
-                compact.extend(raw.chars().filter(|c| !c.is_whitespace()));
-                pending_cfg_test |= compact.contains("cfg(test)");
+                pending_cfg_test |= is_cfg_test_attr(&raw);
                 if let Some(inner) = raw
                     .trim()
                     .strip_prefix("#[")
@@ -478,8 +476,9 @@ pub(super) fn collect_top_level_mods(
                     .map(|n| n.text().into_owned())
                     .unwrap_or_default();
                 let path_attr = pending_path.take();
-                if !pending_cfg_test && name != "tests" && !name.is_empty() {
-                    let is_ext = child.field("body").is_none();
+                let is_ext = child.field("body").is_none();
+                let in_test_module = pending_cfg_test || name == "tests";
+                if !name.is_empty() && (is_ext || !in_test_module) {
                     if is_ext {
                         external_mods.insert(name.clone());
                     }
@@ -500,6 +499,7 @@ pub(super) fn collect_top_level_mods(
                         visibility: extract_visibility(&child),
                         resolved_module,
                         resolved_file_path,
+                        in_test_module,
                         span: tree.node_span(&child),
                     });
                 }

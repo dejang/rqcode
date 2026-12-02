@@ -189,6 +189,11 @@ impl<'a> TsBehavior<'a> {
             return false;
         };
 
+        if is_expect_callee(&obj) && matches!(matcher, "assertions" | "hasAssertions") {
+            self.facts.record_assertion(AssertionOutcome::Other);
+            return true;
+        }
+
         if is_assert_root(&obj) {
             let outcome = match matcher {
                 "equal" | "strictEqual" | "deepEqual" | "deepStrictEqual" | "sameMembers"

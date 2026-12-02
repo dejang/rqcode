@@ -90,6 +90,8 @@ impl<'a> SwiftNormalizeDialect<'a> {
         }
     }
 
+    // Dialect visitor helper: emits Swift pattern tokens to `TreeBuilder` while passing `self` into `norm.walk`.
+    // rqcode:allow(feature-envy)
     fn walk_pattern_slice(&mut self, norm: &mut CstNormalizer, nodes: &[SwiftNode<'_>]) {
         let mut i = 0;
         while i < nodes.len() {

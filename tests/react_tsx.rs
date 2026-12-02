@@ -47,7 +47,7 @@ fn discovers_typescript_and_tsx_extensions_including_uppercase() -> Result<(), B
             ("src/cjs.cts", "export const tag = \"c\";\n"),
             (
                 "src/Banner.TSX",
-                "import React from \"react\";\nfunction PromoTag() { return <span>sale</span>; }\nexport function Banner() { return <aside><PromoTag /></aside>; }\n",
+                "import React from \"react\";\nexport function PromoTag() { return <span>sale</span>; }\nexport function Banner() { return <aside><PromoTag /></aside>; }\n",
             ),
         ],
     )?;
@@ -389,7 +389,7 @@ fn destructured_props_preserve_positional_arity() -> Result<(), Box<dyn Error>> 
                 r#"import React from "react";
 import { Order } from "../models/order";
 interface Pair { first: string; second: string; }
-function readPair({ first, second }: Pair, order: Order): string {
+export function readPair({ first, second }: Pair, order: Order): string {
   return `${first}:${second}:${order.label}`;
 }
 export function ArityViewer({ pair, order }: { pair: Pair; order: Order }) {

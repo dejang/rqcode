@@ -237,12 +237,14 @@ impl<'a, 'b> MacroTokenScanner<'a, 'b> {
             self.scan_matches_macro(tt);
             return true;
         }
-        if macro_name == "vec" {
-            RustBehavior::new(&mut self.data.behavior).classify_macro("vec", tt, false);
-            self.scan(tt);
-            return true;
+        RustBehavior::new(&mut self.data.behavior).classify_macro(macro_name, tt, false);
+        let prev = self.in_assert_macro;
+        if behavior::is_assert_macro(macro_name) {
+            self.in_assert_macro = true;
         }
-        false
+        self.scan(tt);
+        self.in_assert_macro = prev;
+        true
     }
 
     fn consume_ident(&mut self, nodes: &[TsNode<'a>], start: usize) -> usize {

@@ -145,6 +145,184 @@ rules_dir = "custom-rules"
 }
 
 #[test]
+fn cfg_test_out_of_line_module_is_classified_as_unit_test_transitively()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let src = dir.path().join("src");
+    let testutil_dir = src.join("testutil");
+    std::fs::create_dir_all(&testutil_dir)?;
+
+    std::fs::write(
+        src.join("lib.rs"),
+        r"
+#[cfg(test)]
+mod testutil;
+pub mod worker;
+
+pub fn greet(x: i32) -> i32 {
+    x + 1
+}
+",
+    )?;
+
+    std::fs::write(
+        testutil_dir.join("mod.rs"),
+        r"
+mod sub;
+
+pub fn run_check(x: i32) {
+    sub::verify(x);
+}
+",
+    )?;
+
+    std::fs::write(
+        testutil_dir.join("sub.rs"),
+        r"
+pub fn verify(x: i32) {
+    let val = Some(crate::greet(x));
+    assert_eq!(val.unwrap(), x + 1);
+}
+",
+    )?;
+
+    std::fs::write(
+        src.join("worker.rs"),
+        r"
+pub fn work(x: i32) -> i32 {
+    crate::greet(x)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::testutil;
+
+    #[test]
+    fn checks_greet_via_testutil() {
+        testutil::run_check(1);
+    }
+}
+",
+    )?;
+
+    let report = Analyzer::default().check_path(dir.path(), &Config::default())?;
+    let bad: Vec<&Diagnostic> = report
+        .diagnostics()
+        .iter()
+        .filter(|d| {
+            matches!(
+                d.rule_id(),
+                "test-bypasses-public-surface"
+                    | "test-only-production-api"
+                    | "assertion-free-test"
+                    | "unwrap-or-expect"
+            )
+        })
+        .collect();
+    assert!(
+        bad.is_empty(),
+        "expected no false positives for #[cfg(test)] mod testutil, got:\n{}",
+        report.render_text()
+    );
+    Ok(())
+}
+
+#[test]
+fn private_ancestor_trait_impl_called_from_sibling_module_is_reachable()
+-> Result<(), Box<dyn Error>> {
+    let dir = tempfile::tempdir()?;
+    let flags_dir = dir.path().join("src").join("flags");
+    std::fs::create_dir_all(&flags_dir)?;
+
+    std::fs::write(
+        dir.path().join("src").join("lib.rs"),
+        r"
+pub mod flags;
+
+pub fn run() -> usize {
+    flags::parse::execute()
+}
+",
+    )?;
+
+    std::fs::write(
+        flags_dir.join("mod.rs"),
+        r"
+mod defs;
+pub mod parse;
+
+trait Flag {
+    fn update(&self, cfg: &mut Config);
+}
+
+pub struct Config {
+    pub mode: usize,
+}
+
+impl Config {
+    pub fn set_mode(&mut self, value: usize) {
+        self.mode = value;
+    }
+}
+",
+    )?;
+
+    std::fs::write(
+        flags_dir.join("defs.rs"),
+        r"
+use super::{Config, Flag};
+
+pub struct ModeFlag;
+
+impl Flag for ModeFlag {
+    fn update(&self, cfg: &mut Config) {
+        cfg.set_mode(1);
+    }
+}
+",
+    )?;
+
+    std::fs::write(
+        flags_dir.join("parse.rs"),
+        r"
+use super::{Config, Flag, defs::ModeFlag};
+
+pub fn execute() -> usize {
+    let mut cfg = Config { mode: 0 };
+    let flag: &dyn Flag = &ModeFlag;
+    flag.update(&mut cfg);
+    cfg.mode
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn updates_mode_directly() {
+        let mut cfg = Config { mode: 0 };
+        cfg.set_mode(2);
+        assert_eq!(cfg.mode, 2);
+    }
+}
+",
+    )?;
+
+    let report = Analyzer::default().check_path(dir.path(), &Config::default())?;
+    let test_only: Vec<&Diagnostic> = report
+        .diagnostics()
+        .iter()
+        .filter(|d| d.rule_id() == "test-only-production-api")
+        .collect();
+    assert!(
+        test_only.is_empty(),
+        "expected Flag::update callee to be reachable in production, got:\n{}",
+        report.render_text()
+    );
+    Ok(())
+}
+
+#[test]
 fn rqcode_passes_its_own_quality_gate() -> Result<(), Box<dyn Error>> {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let config = Config::load_from_dir(manifest_dir)?;

@@ -99,6 +99,9 @@ impl AstGrepYamlRule {
         let Some(severity) = self.severity else {
             return Vec::new();
         };
+        if self.skip_tests && codebase.file(file_id).is_test_file() {
+            return Vec::new();
+        }
 
         let rules = self
             .collection

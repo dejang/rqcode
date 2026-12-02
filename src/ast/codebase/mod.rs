@@ -272,9 +272,10 @@ mod tests {
     use crate::ast::ModulePath;
     use crate::ast::item::{
         CallKind, CallReceiver, CallSite, ConditionalGuard, ExportBinding, ExportDecl,
-        ExportOrigin, FieldAccess, FieldDecl, FunctionBehaviorFacts, FunctionCouplingFacts,
-        FunctionDecl, FunctionRole, ImportDecl, ImportKind, ImportOrigin, ImportTargetScope,
-        ParamAccess, ParamDecl, SubclassPolicy, TypeDecl, TypeKind, TypeRef, Visibility,
+        ExportOrigin, FieldAccess, FieldDecl, FunctionAbi, FunctionBehaviorFacts,
+        FunctionCouplingFacts, FunctionDecl, FunctionRole, ImportDecl, ImportKind, ImportOrigin,
+        ImportTargetScope, ParamAccess, ParamDecl, SubclassPolicy, TypeDecl, TypeKind, TypeRef,
+        Visibility,
     };
     use crate::ast::similarity::NormalizedTree;
     use crate::lang::rust::rust_language_spec;
@@ -297,6 +298,7 @@ mod tests {
             member_separator: rust.member_separator(),
             role: FileRole::Module,
             barrel_kind: crate::ast::BarrelKind::None,
+            has_opaque_surface: false,
             module_decls: Vec::new(),
             imports,
             exports: Vec::new(),
@@ -322,6 +324,7 @@ mod tests {
             explicit_visibility: false,
             export_binding: ExportBinding::Standard,
             is_lifecycle: false,
+            abi: FunctionAbi::Native,
             role,
             conditional_guard: ConditionalGuard::None,
             params: Vec::new(),
@@ -333,6 +336,7 @@ mod tests {
             local_bindings: Vec::new(),
             field_inits: Vec::new(),
             referenced_idents: Vec::new(),
+            repeated_referenced_idents: Vec::new(),
             scoped_ident_refs: Vec::new(),
             coupling: FunctionCouplingFacts::default(),
             behavior: FunctionBehaviorFacts::default(),

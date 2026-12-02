@@ -201,9 +201,12 @@ impl<'a, 'b> SwiftCallRecorder<'a, 'b> {
                     CallReceiver::Named(root)
                 }
             }
-            _ => match self.ctx.infer_expr_origin(&cur, self.shadowed).into_type() {
-                Some(TypeRef::SelfType) => CallReceiver::SelfType,
-                Some(TypeRef::Named(ty_name)) => CallReceiver::Named(ty_name),
+            _ => match self
+                .ctx
+                .infer_expr_origin(&cur, self.shadowed)
+                .into_call_receiver()
+            {
+                Some(recv) => recv,
                 None => return CallReceiver::Named(target.text().into_owned()),
             },
         };
@@ -212,10 +215,9 @@ impl<'a, 'b> SwiftCallRecorder<'a, 'b> {
     }
 
     fn fallback_receiver(&self, node: &SwiftNode<'a>) -> CallReceiver {
-        match self.ctx.infer_expr_origin(node, self.shadowed).into_type() {
-            Some(TypeRef::SelfType) => CallReceiver::SelfType,
-            Some(TypeRef::Named(ty_name)) => CallReceiver::Named(ty_name),
-            None => CallReceiver::Named(node.text().into_owned()),
-        }
+        self.ctx
+            .infer_expr_origin(node, self.shadowed)
+            .into_call_receiver()
+            .unwrap_or_else(|| CallReceiver::Named(node.text().into_owned()))
     }
 }

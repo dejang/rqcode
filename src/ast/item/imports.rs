@@ -65,6 +65,8 @@ impl ImportDecl {
 pub struct ModuleDecl {
     pub name: String,
     pub visibility: Visibility,
+    /// True when declared under a test-only guard (e.g., `#[cfg(test)] mod testutil;`).
+    pub in_test_module: bool,
     /// Optional resolved target module when a submodule points outside the default child path.
     pub resolved_module: Option<ModulePath>,
     /// Optional relative file path resolved from syntax (e.g., `#[path = "..."]`) for workspace remapping.

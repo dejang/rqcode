@@ -29,6 +29,7 @@ pub(super) struct BarrelBoundary {
     barrel_module: ModulePath,
     wildcard_modules: HashSet<ModulePath>,
     exported_symbols: HashSet<(ModulePath, String)>,
+    is_opaque: bool,
 }
 
 impl BarrelBoundary {
@@ -36,11 +37,13 @@ impl BarrelBoundary {
         barrel_module: ModulePath,
         wildcard_modules: HashSet<ModulePath>,
         exported_symbols: HashSet<(ModulePath, String)>,
+        is_opaque: bool,
     ) -> Self {
         Self {
             barrel_module,
             wildcard_modules,
             exported_symbols,
+            is_opaque,
         }
     }
     pub(super) const fn barrel_module(&self) -> &ModulePath {
@@ -48,7 +51,8 @@ impl BarrelBoundary {
     }
 
     fn exports(&self, target_module: &ModulePath, symbol: &str, is_default_export: bool) -> bool {
-        (!is_default_export && self.wildcard_modules.contains(target_module))
+        self.is_opaque
+            || (!is_default_export && self.wildcard_modules.contains(target_module))
             || self
                 .exported_symbols
                 .contains(&(target_module.clone(), symbol.to_string()))
@@ -66,6 +70,7 @@ pub(super) struct SurfaceData {
     pub(super) module_tree_languages: HashSet<LanguageId>,
     pub(super) public_modules: HashSet<ModulePath>,
     pub(super) bin_only_modules: HashSet<ModulePath>,
+    pub(super) opaque_surface_modules: HashSet<Vec<String>>,
     pub(super) wildcard_reexported_modules: HashSet<ModulePath>,
     pub(super) reexported_symbols: HashSet<(ModulePath, String)>,
     pub(super) barrels: Vec<BarrelBoundary>,
@@ -75,7 +80,8 @@ pub(super) struct SurfaceData {
 ///
 /// Combines per-language module trees (`FileRole::LibraryRoot` + `ModuleDecl` + `ExportDecl`),
 /// directory barrel boundaries (`FileAst::is_directory_barrel` + `ExportDecl`), public signature type
-/// reachability, and package-level visibility declarations into a uniform [`EffectiveVisibility`] API.
+/// reachability, opaque-surface fail-open boundaries, and package-level visibility declarations
+/// into a uniform [`EffectiveVisibility`] API.
 pub struct PublicSurface {
     active_languages: HashSet<LanguageId>,
     file_languages: Vec<LanguageId>,
@@ -83,6 +89,7 @@ pub struct PublicSurface {
     module_tree_languages: HashSet<LanguageId>,
     public_modules: HashSet<ModulePath>,
     bin_only_modules: HashSet<ModulePath>,
+    opaque_surface_modules: HashSet<Vec<String>>,
     wildcard_reexported_modules: HashSet<ModulePath>,
     reexported_symbols: HashSet<(ModulePath, String)>,
     reachable_public_types: HashSet<TypeId>,
@@ -98,6 +105,7 @@ impl PublicSurface {
             module_tree_languages: data.module_tree_languages,
             public_modules: data.public_modules,
             bin_only_modules: data.bin_only_modules,
+            opaque_surface_modules: data.opaque_surface_modules,
             wildcard_reexported_modules: data.wildcard_reexported_modules,
             reexported_symbols: data.reexported_symbols,
             reachable_public_types: HashSet::new(),
@@ -356,6 +364,19 @@ impl PublicSurface {
         self.bypasses_enclosing_barrel(test_module, target_module, symbol, is_default_export)
     }
 
+    fn has_opaque_surface_ancestor(&self, module: &ModulePath) -> bool {
+        if self.opaque_surface_modules.is_empty() {
+            return false;
+        }
+        let segs = module.segments();
+        for len in 1..=segs.len() {
+            if self.opaque_surface_modules.contains(&segs[..len]) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn is_public_in_module_tree(
         &self,
         module: &ModulePath,
@@ -363,6 +384,7 @@ impl PublicSurface {
         is_default_export: bool,
     ) -> bool {
         self.public_modules.contains(module)
+            || self.has_opaque_surface_ancestor(module)
             || (!is_default_export && self.wildcard_reexported_modules.contains(module))
             || self
                 .reexported_symbols

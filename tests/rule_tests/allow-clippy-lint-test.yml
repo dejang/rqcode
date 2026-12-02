@@ -7,6 +7,9 @@ valid:
         let rounded = bpm as i64;
         rounded
     }
+  - |
+    #![allow(deprecated)]
+    fn probe() {}
 invalid:
   - |
     #[cfg(test)]

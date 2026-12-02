@@ -29,6 +29,7 @@ struct ExtractedItems<'a> {
     top_level_idents: Vec<String>,
     module_mocks: Vec<ModuleMock>,
     has_value_export: bool,
+    has_opaque_surface: bool,
     pending_local_exports: Vec<(String, bool)>,
     pending_export_calls: Vec<PendingExportCall<'a>>,
 }
@@ -118,6 +119,7 @@ impl<'a> TypeScriptExtractor<'a> {
             member_separator: self.tree.language().member_separator(),
             role,
             barrel_kind,
+            has_opaque_surface: self.items.has_opaque_surface,
             module_decls: Vec::new(),
             imports: self.items.imports,
             exports: self.items.exports,
@@ -547,6 +549,10 @@ impl<'a> TypeScriptExtractor<'a> {
             }
         }
         if !in_test_context {
+            if components::is_dynamic_export_expr(&expr_node) {
+                self.items.has_opaque_surface = true;
+                self.items.has_value_export = true;
+            }
             self.record_top_level_fallback(&expr_node);
         }
     }

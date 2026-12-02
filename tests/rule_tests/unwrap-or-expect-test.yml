@@ -9,6 +9,12 @@ valid:
             let _ = run().expect("the fixture is present");
         }
     }
+  - |
+    #[test]
+    fn standalone_test() {
+        let _ = open().unwrap();
+        let _ = run().expect("the fixture is present");
+    }
 invalid:
   - |
     fn probe(row: Option<u32>) -> u32 {

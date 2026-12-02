@@ -16,6 +16,7 @@ struct TypeDeclCtx<'b> {
 
 #[derive(Default)]
 struct ExtractedItems {
+    has_opaque_surface: bool,
     imports: Vec<ImportDecl>,
     exports: Vec<ExportDecl>,
     types: Vec<TypeDecl>,
@@ -104,6 +105,7 @@ impl<'a> SwiftExtractor<'a> {
             member_separator: self.tree.language().member_separator(),
             role: self.file_role,
             barrel_kind: BarrelKind::None,
+            has_opaque_surface: self.out.has_opaque_surface,
             module_decls: Vec::new(),
             imports: self.out.imports,
             exports: self.out.exports,
@@ -141,6 +143,16 @@ impl<'a> SwiftExtractor<'a> {
                 }
             }
             "property_declaration" if !in_test_context => self.collect_property_expr_idents(node),
+            "macro_invocation" if !in_test_context => {
+                let is_diag = node
+                    .children()
+                    .find(|c| c.kind() == "simple_identifier")
+                    .is_some_and(|id| matches!(id.text().trim(), "warning" | "error"));
+                if !is_diag {
+                    self.out.has_opaque_surface = true;
+                }
+                syntax::collect_leaf_idents(node, &mut self.out.top_level_idents);
+            }
             "comment" | "multiline_comment" | "typealias_declaration" | "property_declaration" => {}
             _ if !in_test_context => {
                 syntax::collect_leaf_idents(node, &mut self.out.top_level_idents);

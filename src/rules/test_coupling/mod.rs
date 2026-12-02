@@ -374,7 +374,9 @@ impl<'a> TestCouplingIndex<'a> {
         }
         if target.decl.is_interface_impl {
             return target.resolved_interface.is_none_or(|iface_id| {
-                self.codebase.ty(iface_id).decl.visibility != Visibility::Private
+                let iface = self.codebase.ty(iface_id);
+                iface.decl.visibility != Visibility::Private
+                    || caller_module.is_same_or_child_of(&iface.module_path)
             });
         }
         target.decl.visibility != Visibility::Private

@@ -8,6 +8,12 @@ use crate::ast::FileAst;
 use crate::ast::item::{CallKind, CallReceiver, FunctionDecl, InterfaceImplRole, TypeKind};
 use std::collections::{HashMap, HashSet};
 
+#[derive(Clone, Copy)]
+struct CallCtx<'a, 'b> {
+    func_index: &'b FuncIndex<'a>,
+    ret_types: &'b [Option<TypeId>],
+}
+
 /// Binds function declarations, local variables, and call receivers to resolved [`TypeId`]s.
 pub(super) struct FunctionBinder<'a> {
     files: &'a [FileAst],
@@ -193,12 +199,16 @@ impl<'a> FunctionBinder<'a> {
     ) {
         let ret_types: Vec<Option<TypeId>> =
             functions.iter().map(|f| f.resolved_return_type).collect();
+        let call_ctx = CallCtx {
+            func_index,
+            ret_types: &ret_types,
+        };
         let free_funcs = FreeFuncTable::build(functions);
         let mut inferred_params: HashSet<(FuncId, usize)> = HashSet::new();
 
         for _ in 0..4 {
-            let mut changed = self.infer_local_bindings(functions, func_index, &ret_types);
-            let candidates = self.collect_helper_param_candidates(functions, &free_funcs);
+            let mut changed = self.infer_local_bindings(functions, call_ctx);
+            let candidates = self.collect_helper_param_candidates(functions, &free_funcs, call_ctx);
             for ((target_id, param_idx), candidate) in candidates {
                 let target = &mut functions[target_id.0];
                 let Some(param) = target.resolved_params.get(param_idx) else {
@@ -237,34 +247,40 @@ impl<'a> FunctionBinder<'a> {
             }
         }
 
-        self.resolve_calls_and_fields(functions);
+        self.resolve_calls_and_fields(functions, call_ctx);
     }
 
     fn infer_local_bindings(
         &self,
         functions: &mut [IndexedFunc],
-        func_index: &FuncIndex<'_>,
-        ret_types: &[Option<TypeId>],
+        call_ctx: CallCtx<'_, '_>,
     ) -> bool {
         let mut changed = false;
-        let mut seen = HashSet::new();
         for func in functions.iter_mut() {
             for binding in &func.decl.local_bindings {
-                if func.resolved_local_types.contains_key(&binding.name)
-                    || binding.init_callee.is_none()
-                {
+                if func.resolved_local_types.contains_key(&binding.name) {
                     continue;
                 }
+                let Some(init_callee) = binding.init_callee.as_deref() else {
+                    continue;
+                };
                 let owner_tid = match (binding.init_call_kind, binding.init_receiver.as_ref()) {
                     (_, None) => None,
                     (Some(CallKind::Scoped), Some(CallReceiver::Named(name))) => {
                         self.resolver.resolve(self.func_ctx(func), name)
                     }
-                    (_, Some(recv)) => self.resolve_receiver_for_func(func, recv),
+                    (_, Some(recv)) => self.resolve_receiver_for_func(func, recv, call_ctx, 0),
                 };
-                let inferred = func_index
-                    .resolve_binding_init(func, owner_tid, binding, &mut seen)
-                    .and_then(|fid| ret_types[fid.0]);
+                let inferred = call_ctx
+                    .func_index
+                    .resolve_call_target(
+                        func,
+                        owner_tid,
+                        binding.init_receiver.as_ref(),
+                        init_callee,
+                        binding.init_call_kind,
+                    )
+                    .and_then(|fid| call_ctx.ret_types[fid.0]);
                 if let Some(tid) = inferred {
                     func.resolved_local_types.insert(binding.name.clone(), tid);
                     changed = true;
@@ -278,6 +294,7 @@ impl<'a> FunctionBinder<'a> {
         &self,
         functions: &[IndexedFunc],
         free_funcs: &FreeFuncTable,
+        call_ctx: CallCtx<'_, '_>,
     ) -> HashMap<(FuncId, usize), Option<TypeId>> {
         // Sound all-agree join: `Some(ty)` = every observed call site passes `ty`;
         // `None` = conflicting types or at least one untyped/unknown call site.
@@ -297,7 +314,7 @@ impl<'a> FunctionBinder<'a> {
                         .arg_receivers
                         .get(arg_idx)
                         .and_then(|r| r.as_ref())
-                        .and_then(|recv| self.resolve_receiver_for_func(caller, recv));
+                        .and_then(|recv| self.resolve_receiver_for_func(caller, recv, call_ctx, 0));
                     param_candidates
                         .entry((target_id, arg_idx))
                         .and_modify(|slot| {
@@ -312,7 +329,7 @@ impl<'a> FunctionBinder<'a> {
         param_candidates
     }
 
-    fn resolve_calls_and_fields(&self, functions: &mut [IndexedFunc]) {
+    fn resolve_calls_and_fields(&self, functions: &mut [IndexedFunc], call_ctx: CallCtx<'_, '_>) {
         for func in functions.iter_mut() {
             func.resolved_call_receivers.clear();
             func.resolved_call_receivers.reserve(func.decl.calls.len());
@@ -322,7 +339,7 @@ impl<'a> FunctionBinder<'a> {
                 } else {
                     match (call.kind, call.receiver.as_ref()) {
                         (CallKind::Method, Some(recv)) => {
-                            self.resolve_receiver_for_func(func, recv)
+                            self.resolve_receiver_for_func(func, recv, call_ctx, 0)
                         }
                         (CallKind::Scoped, Some(CallReceiver::Named(recv))) => {
                             self.resolver.resolve(self.func_ctx(func), recv)
@@ -364,7 +381,7 @@ impl<'a> FunctionBinder<'a> {
                 let resolved = esc
                     .target_receiver
                     .as_ref()
-                    .and_then(|r| self.resolve_receiver_for_func(func, r));
+                    .and_then(|r| self.resolve_receiver_for_func(func, r, call_ctx, 0));
                 func.resolved_escape_targets.push(resolved);
             }
 
@@ -375,7 +392,7 @@ impl<'a> FunctionBinder<'a> {
                 let resolved = spy
                     .target_receiver
                     .as_ref()
-                    .and_then(|r| self.resolve_receiver_for_func(func, r));
+                    .and_then(|r| self.resolve_receiver_for_func(func, r, call_ctx, 0));
                 func.resolved_spy_targets.push(resolved);
             }
 
@@ -386,7 +403,7 @@ impl<'a> FunctionBinder<'a> {
                 let resolved = ra
                     .target_receiver
                     .as_ref()
-                    .and_then(|r| self.resolve_receiver_for_func(func, r));
+                    .and_then(|r| self.resolve_receiver_for_func(func, r, call_ctx, 0));
                 func.resolved_repr_targets.push(resolved);
             }
         }
@@ -471,7 +488,16 @@ impl<'a> FunctionBinder<'a> {
         out
     }
 
-    fn resolve_receiver_for_func(&self, func: &IndexedFunc, recv: &CallReceiver) -> Option<TypeId> {
+    fn resolve_receiver_for_func(
+        &self,
+        func: &IndexedFunc,
+        recv: &CallReceiver,
+        call_ctx: CallCtx<'_, '_>,
+        depth: usize,
+    ) -> Option<TypeId> {
+        if depth >= 16 {
+            return None;
+        }
         match recv {
             CallReceiver::SelfInstance | CallReceiver::SelfType => func.resolved_owner,
             CallReceiver::Module(_) => None,
@@ -481,11 +507,31 @@ impl<'a> FunctionBinder<'a> {
                 .copied()
                 .or_else(|| self.resolver.resolve(self.func_ctx(func), name)),
             CallReceiver::FieldPath { base, fields } => {
-                let mut current = self.resolve_receiver_for_func(func, base)?;
+                let mut current =
+                    self.resolve_receiver_for_func(func, base, call_ctx, depth + 1)?;
                 for field in fields {
                     current = *self.field_types.get(&(current, field.as_str()))?;
                 }
                 Some(current)
+            }
+            CallReceiver::CallResult {
+                receiver,
+                callee,
+                kind,
+            } => {
+                let owner_tid = match (*kind, receiver.as_deref()) {
+                    (_, None) => None,
+                    (CallKind::Scoped, Some(CallReceiver::Named(name))) => {
+                        self.resolver.resolve(self.func_ctx(func), name)
+                    }
+                    (_, Some(inner)) => {
+                        self.resolve_receiver_for_func(func, inner, call_ctx, depth + 1)
+                    }
+                };
+                call_ctx
+                    .func_index
+                    .resolve_call_target(func, owner_tid, receiver.as_deref(), callee, Some(*kind))
+                    .and_then(|fid| call_ctx.ret_types[fid.0])
             }
         }
     }

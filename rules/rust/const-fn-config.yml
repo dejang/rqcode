@@ -15,27 +15,28 @@ rule:
             field: trait
             kind: type_identifier
           stopBy: end
+    - not:
+        has:
+          field: body
+          has:
+            any:
+              - kind: let_declaration
+              - kind: expression_statement
+              - kind: call_expression
+              - kind: macro_invocation
+              - kind: struct_expression
+            stopBy: end
     - any:
         - has:
             kind: function_modifiers
             regex: '\bconst\b'
         - has:
             field: body
-            all:
-              - not:
-                  has:
-                    any:
-                      - kind: let_declaration
-                      - kind: expression_statement
-                      - kind: call_expression
-                      - kind: macro_invocation
-                      - kind: struct_expression
-                    stopBy: end
-              - has:
-                  any:
-                    - kind: integer_literal
-                    - kind: float_literal
-                    - kind: string_literal
-                    - kind: boolean_literal
-                    - kind: array_expression
-                  stopBy: end
+            has:
+              any:
+                - kind: integer_literal
+                - kind: float_literal
+                - kind: string_literal
+                - kind: boolean_literal
+                - kind: array_expression
+              stopBy: end

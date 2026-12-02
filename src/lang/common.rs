@@ -435,6 +435,20 @@ impl ExprOrigin {
         self.ty
     }
 
+    pub(crate) fn into_call_receiver(self) -> Option<CallReceiver> {
+        match self.ty {
+            Some(TypeRef::SelfType) => Some(CallReceiver::SelfType),
+            Some(TypeRef::Named(name)) => Some(CallReceiver::Named(name)),
+            None => self.callee.map(|callee| {
+                CallReceiver::call_result(
+                    self.receiver,
+                    callee,
+                    self.call_kind.unwrap_or(CallKind::Free),
+                )
+            }),
+        }
+    }
+
     pub(crate) fn into_local_binding(self, name: String) -> Option<LocalBinding> {
         (self.ty.is_some() || self.callee.is_some()).then_some(LocalBinding {
             name,

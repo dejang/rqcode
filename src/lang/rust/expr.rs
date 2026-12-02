@@ -1,7 +1,11 @@
 use super::TsNode;
 use super::syntax;
-use crate::ast::item::{CallKind, CallReceiver, TypeRef};
+use crate::ast::item::{CallKind, CallReceiver};
 use crate::lang::common::ExprOrigin;
+
+fn starts_uppercase(s: &str) -> bool {
+    s.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+}
 
 pub(super) fn is_same_module_prefix(prefix: &[String], inline_depth: usize) -> bool {
     (prefix.len() == 1 && prefix[0] == "self")
@@ -53,11 +57,7 @@ pub(super) fn extract_expr_receiver(
             let base = extract_expr_receiver(&cur, scope)?;
             Some(CallReceiver::field_path(base, fields))
         }
-        _ => match infer_expr_origin(node, scope).into_type() {
-            Some(TypeRef::SelfType) => Some(CallReceiver::SelfType),
-            Some(TypeRef::Named(name)) => Some(CallReceiver::Named(name)),
-            None => None,
-        },
+        _ => infer_expr_origin(node, scope).into_call_receiver(),
     }
 }
 
@@ -73,28 +73,20 @@ pub(super) fn infer_expr_origin(
             .children()
             .find(TsNode::is_named)
             .map_or_else(ExprOrigin::default, |c| infer_expr_origin(&c, scope)),
-        "identifier" => {
-            let text = node.text();
-            if text.chars().next().is_some_and(|c| c.is_ascii_uppercase()) {
-                ExprOrigin::of_type(Some(syntax::rust_type_ref(text.into_owned())))
-            } else {
-                ExprOrigin::default()
-            }
+        "identifier" if starts_uppercase(&node.text()) => {
+            ExprOrigin::of_type(Some(syntax::rust_type_ref(node.text().into_owned())))
         }
-        "scoped_identifier" => {
-            if let Some((prefix, name)) = syntax::split_scoped_path(node)
-                && name.chars().next().is_some_and(|c| c.is_ascii_uppercase())
-            {
+        "scoped_identifier" => syntax::split_scoped_path(node)
+            .filter(|(_, name)| starts_uppercase(name))
+            .map_or_else(ExprOrigin::default, |(prefix, name)| {
                 let resolved = resolve_scoped_prefix(&prefix, scope);
                 let full = if resolved.is_empty() {
                     name
                 } else {
                     format!("{resolved}::{name}")
                 };
-                return ExprOrigin::of_type(Some(syntax::rust_type_ref(full)));
-            }
-            ExprOrigin::default()
-        }
+                ExprOrigin::of_type(Some(syntax::rust_type_ref(full)))
+            }),
         "struct_expression" => {
             ExprOrigin::of_type(node.field("name").map(|n| {
                 scope.normalize_type_ref(syntax::rust_type_ref(strip_turbofish(&n.text())))
@@ -104,13 +96,12 @@ pub(super) fn infer_expr_origin(
             let Some(raw_func) = node.field("function") else {
                 return ExprOrigin::default();
             };
-            let func_node = if raw_func.kind() == "generic_function" {
-                let Some(inner) = raw_func.field("function") else {
-                    return ExprOrigin::default();
-                };
-                inner
+            let Some(func_node) = (if raw_func.kind() == "generic_function" {
+                raw_func.field("function")
             } else {
-                raw_func
+                Some(raw_func)
+            }) else {
+                return ExprOrigin::default();
             };
             match func_node.kind().as_ref() {
                 "identifier" => {
@@ -138,7 +129,7 @@ pub(super) fn infer_expr_origin(
                         return ExprOrigin::default();
                     };
                     if let Some(owner) = prefix.last()
-                        && owner.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                        && starts_uppercase(owner)
                     {
                         if matches!(
                             owner.as_str(),
@@ -150,7 +141,12 @@ pub(super) fn infer_expr_origin(
                             return infer_expr_origin(&first_arg, scope);
                         }
                         let resolved = resolve_scoped_prefix(&prefix, scope);
-                        return ExprOrigin::of_type(Some(syntax::rust_type_ref(resolved)));
+                        if starts_uppercase(&callee) || matches!(callee.as_str(), "new" | "default")
+                        {
+                            return ExprOrigin::of_type(Some(syntax::rust_type_ref(resolved)));
+                        }
+                        let recv = syntax::rust_scoped_receiver(resolved);
+                        return ExprOrigin::of_call(recv, callee, CallKind::Scoped);
                     }
                     if is_same_module_prefix(&prefix, scope.inline_depth()) {
                         return ExprOrigin::of_call(None, callee, CallKind::SameModule);

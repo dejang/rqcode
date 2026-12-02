@@ -468,16 +468,9 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
                 self.record_nested_member_call(&obj, callee, arg_receivers, is_assertion, span);
             }
             _ => {
-                let receiver = if let Some(ty) =
-                    super::expr::infer_expr_origin(&obj, self.ctx.namespace_imports()).into_type()
-                {
-                    match ty {
-                        TypeRef::SelfType => CallReceiver::SelfType,
-                        TypeRef::Named(name) => CallReceiver::Named(name),
-                    }
-                } else {
-                    CallReceiver::Named(obj.text().into_owned())
-                };
+                let receiver = super::expr::infer_expr_origin(&obj, self.ctx.namespace_imports())
+                    .into_call_receiver()
+                    .unwrap_or_else(|| CallReceiver::Named(obj.text().into_owned()));
                 self.acc.push_call(CallSite {
                     kind: CallKind::Method,
                     callee,

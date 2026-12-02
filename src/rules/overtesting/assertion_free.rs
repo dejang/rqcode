@@ -1,5 +1,6 @@
 use super::{OvertestingIndex, OvertestingRuleId};
 use crate::ast::codebase::FuncId;
+use crate::ast::item::CallKind;
 use crate::config::OvertestingConfig;
 use crate::diagnostic::Diagnostic;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -16,7 +17,27 @@ pub(super) fn check(index: &OvertestingIndex<'_>, cfg: &OvertestingConfig) -> Ve
         if !index.is_test_code(func) {
             continue;
         }
-        if func.has_any_assertion() && reaches_assertion.insert(func.id) {
+        let has_unresolved_assertion = func.decl.calls.iter().enumerate().any(|(idx, call)| {
+            func.resolved_callees.get(idx).copied().flatten().is_none()
+                && matches!(
+                    call.kind,
+                    CallKind::Free | CallKind::Scoped | CallKind::SameModule
+                )
+                && (call.callee.starts_with("assert_")
+                    || call.callee.starts_with("debug_assert_")
+                    || call
+                        .callee
+                        .strip_prefix("assert")
+                        .or_else(|| call.callee.strip_prefix("expect"))
+                        .is_some_and(|rest| {
+                            rest.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+                        }))
+        });
+        if (func.has_any_assertion()
+            || func.decl.behavior.has_opaque_assertion_site
+            || has_unresolved_assertion)
+            && reaches_assertion.insert(func.id)
+        {
             queue.push_back(func.id);
         }
 

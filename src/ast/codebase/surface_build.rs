@@ -145,6 +145,7 @@ pub(super) struct SurfaceBuilder<'a> {
     is_binary_only_package: bool,
     files_by_mod: HashMap<&'a ModulePath, Vec<&'a FileAst>>,
     mod_decls_by_mod: HashMap<&'a ModulePath, HashMap<&'a str, ModulePath>>,
+    opaque_surface_modules: HashSet<Vec<String>>,
     binary_entry_files: HashSet<FileId>,
     lib_root_languages: HashSet<LanguageId>,
     bin_entry_languages: HashSet<LanguageId>,
@@ -160,6 +161,7 @@ impl<'a> SurfaceBuilder<'a> {
         let mut files_by_mod: HashMap<&'a ModulePath, Vec<&'a FileAst>> = HashMap::new();
         let mut mod_decls_by_mod: HashMap<&'a ModulePath, HashMap<&'a str, ModulePath>> =
             HashMap::new();
+        let mut opaque_surface_modules = HashSet::new();
         let mut binary_entry_files = HashSet::new();
         let mut lib_root_languages = HashSet::new();
         let mut bin_entry_languages = HashSet::new();
@@ -179,13 +181,16 @@ impl<'a> SurfaceBuilder<'a> {
                 }
                 FileRole::Module | FileRole::UnitTest | FileRole::IntegrationTest => {}
             }
+            if file.has_opaque_surface {
+                opaque_surface_modules.insert(file.module_path.segments().to_vec());
+            }
             files_by_mod
                 .entry(&file.module_path)
                 .or_default()
                 .push(file);
-            if !file.module_decls.is_empty() {
+            if file.module_decls.iter().any(|d| !d.in_test_module) {
                 let by_name = mod_decls_by_mod.entry(&file.module_path).or_default();
-                for decl in &file.module_decls {
+                for decl in file.module_decls.iter().filter(|d| !d.in_test_module) {
                     by_name
                         .entry(decl.name.as_str())
                         .or_insert_with(|| decl_target_module(&file.module_path, decl));
@@ -200,6 +205,7 @@ impl<'a> SurfaceBuilder<'a> {
             is_binary_only_package,
             files_by_mod,
             mod_decls_by_mod,
+            opaque_surface_modules,
             binary_entry_files,
             lib_root_languages,
             bin_entry_languages,
@@ -219,6 +225,7 @@ impl<'a> SurfaceBuilder<'a> {
             module_tree_languages: mod_tree.languages,
             public_modules: mod_tree.public_modules,
             bin_only_modules: mod_tree.bin_only_modules,
+            opaque_surface_modules: self.opaque_surface_modules.clone(),
             wildcard_reexported_modules: mod_tree.reexports.wildcard_modules,
             reexported_symbols: mod_tree.reexports.exported_symbols,
             barrels,
@@ -272,13 +279,10 @@ impl<'a> SurfaceBuilder<'a> {
         let mut all_lib_modules: HashSet<ModulePath> = HashSet::new();
         let mut queue: VecDeque<ModulePath> = VecDeque::new();
         for file in self.files {
-            if file.role == FileRole::LibraryRoot {
-                if !file.module_decls.is_empty() {
-                    languages.insert(file.language);
-                }
-                if all_lib_modules.insert(file.module_path.clone()) {
-                    queue.push_back(file.module_path.clone());
-                }
+            if file.role == FileRole::LibraryRoot
+                && all_lib_modules.insert(file.module_path.clone())
+            {
+                queue.push_back(file.module_path.clone());
             }
         }
         while let Some(mod_path) = queue.pop_front() {
@@ -286,10 +290,8 @@ impl<'a> SurfaceBuilder<'a> {
                 continue;
             };
             for file in mod_files {
-                if !file.module_decls.is_empty() {
+                for decl in file.module_decls.iter().filter(|d| !d.in_test_module) {
                     languages.insert(file.language);
-                }
-                for decl in &file.module_decls {
                     let child = decl_target_module(&mod_path, decl);
                     if all_lib_modules.insert(child.clone()) {
                         queue.push_back(child);
@@ -305,7 +307,7 @@ impl<'a> SurfaceBuilder<'a> {
             return;
         };
         for file in mod_files {
-            for decl in &file.module_decls {
+            for decl in file.module_decls.iter().filter(|d| !d.in_test_module) {
                 if decl.visibility == Visibility::Public {
                     state.push_public_module(&decl_target_module(mod_path, decl));
                 }
@@ -378,7 +380,7 @@ impl<'a> SurfaceBuilder<'a> {
         let mut queue: VecDeque<ModulePath> = VecDeque::new();
         for &bin_fid in &self.binary_entry_files {
             let file = &self.files[bin_fid.0];
-            for decl in &file.module_decls {
+            for decl in file.module_decls.iter().filter(|d| !d.in_test_module) {
                 let child = decl_target_module(&file.module_path, decl);
                 if !all_lib_modules.contains(&child) && bin_only.insert(child.clone()) {
                     queue.push_back(child);
@@ -390,7 +392,7 @@ impl<'a> SurfaceBuilder<'a> {
                 continue;
             };
             for file in mod_files {
-                for decl in &file.module_decls {
+                for decl in file.module_decls.iter().filter(|d| !d.in_test_module) {
                     let child = decl_target_module(&mod_path, decl);
                     if !all_lib_modules.contains(&child) && bin_only.insert(child.clone()) {
                         queue.push_back(child);
@@ -433,6 +435,7 @@ impl<'a> SurfaceBuilder<'a> {
                 file.module_path.clone(),
                 closure.wildcard_modules,
                 closure.exported_symbols,
+                file.has_opaque_surface,
             ));
         }
         barrels

@@ -1,10 +1,9 @@
+use super::manifest::{DepSpec, collect_non_prod_targets, extract_string_list};
 use super::syntax::apply_rust_module_segment;
 use super::{RustConventions, rust_language_spec};
 use crate::ast::item::{ExportOrigin, ImportOrigin};
-use crate::ast::{FileAst, LanguageId, ModulePath, WorkspaceFileMut};
-use crate::lang::workspace_util::{
-    SafeWorkspaceFs, canonical_rel_path, collect_globbed_dirs, normalize_rel_path,
-};
+use crate::ast::{FileAst, FileRole, LanguageId, ModulePath, WorkspaceFileMut};
+use crate::lang::workspace_util::{SafeWorkspaceFs, canonical_rel_path, collect_globbed_dirs};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use toml::Value;
@@ -17,30 +16,7 @@ struct CrateMember {
     module_root: String,
     raw_deps: Vec<DepSpec>,
     dep_map: HashMap<String, String>,
-}
-
-struct DepSpec {
-    local_ident: String,
-    target_package: String,
-    target_path: Option<PathBuf>,
-    workspace_inherited: bool,
-    is_renamed: bool,
-}
-
-impl DepSpec {
-    fn parse(base_dir: &Path, dep_key: &str, spec: &Value) -> Self {
-        let sub = spec.as_table();
-        let pkg = sub.and_then(|t| t.get("package")?.as_str());
-        Self {
-            local_ident: dep_key.replace('-', "_"),
-            target_package: pkg.unwrap_or(dep_key).to_string(),
-            target_path: sub.and_then(|t| normalize_rel_path(base_dir, t.get("path")?.as_str()?)),
-            workspace_inherited: sub
-                .and_then(|t| t.get("workspace")?.as_bool())
-                .unwrap_or(false),
-            is_renamed: pkg.is_some(),
-        }
-    }
+    non_prod_targets: HashSet<PathBuf>,
 }
 
 #[derive(Clone, Copy)]
@@ -129,6 +105,7 @@ impl CrateMember {
             lib_ident,
             raw_deps,
             dep_map: HashMap::new(),
+            non_prod_targets: collect_non_prod_targets(val),
         })
     }
 
@@ -204,8 +181,13 @@ impl CrateMember {
             in_test: false,
             is_flat,
         };
+        let role = if self.non_prod_targets.contains(&canonical_rel_path(rel)) {
+            FileRole::IntegrationTest
+        } else {
+            conv.classify_file_role(rel)
+        };
         let mut handle = WorkspaceFileMut::new(file);
-        handle.set_identity(conv.classify_file_role(rel), new_mod.clone());
+        handle.set_identity(role, new_mod.clone());
         handle.visit_module_decls_mut(|decl| {
             let old = decl.resolved_module.clone();
             let by_file = decl.resolved_file_path.as_deref().and_then(|t| {
@@ -417,7 +399,11 @@ impl ManifestScanner {
                 scanner.ingest_workspace(root, &dir, ws, conv);
             }
             if let Some(member) = CrateMember::from_toml(&dir, &val, conv) {
-                for p in member.raw_deps.iter().filter_map(|d| d.target_path.clone()) {
+                for p in member
+                    .raw_deps
+                    .iter()
+                    .filter_map(|d| d.target_path().cloned())
+                {
                     scanner.enqueue(p);
                 }
                 scanner.members.push(member);
@@ -447,7 +433,7 @@ impl ManifestScanner {
             .flatten()
         {
             let parsed = DepSpec::parse(dir, key, spec);
-            if let Some(ref p) = parsed.target_path {
+            if let Some(p) = parsed.target_path() {
                 self.enqueue(p.clone());
             }
             ws_deps.insert(key.clone(), parsed);
@@ -493,24 +479,9 @@ impl CargoWorkspace {
             m.dep_map.insert(meta[idx].0.clone(), meta[idx].1.clone());
             let ws_deps = m.dir.ancestors().find_map(|d| workspaces.get(d));
             for raw in &m.raw_deps {
-                let dep = raw
-                    .workspace_inherited
-                    .then(|| ws_deps?.get(&raw.target_package))
-                    .flatten();
-                let pkg = dep.map_or(&raw.target_package, |w| &w.target_package);
-                if let Some(&tid) = raw
-                    .target_path
-                    .as_ref()
-                    .or_else(|| dep?.target_path.as_ref())
-                    .and_then(|p| by_dir.get(p))
-                    .or_else(|| by_pkg.get(pkg))
-                {
-                    let key = if raw.is_renamed || dep.is_some_and(|w| w.is_renamed) {
-                        &raw.local_ident
-                    } else {
-                        &meta[tid].0
-                    };
-                    m.dep_map.insert(key.clone(), meta[tid].1.clone());
+                if let Some((tid, renamed)) = raw.resolve_target(ws_deps, &by_dir, &by_pkg) {
+                    let key = renamed.unwrap_or(&meta[tid].0);
+                    m.dep_map.insert(key.to_string(), meta[tid].1.clone());
                 }
             }
         }
@@ -560,7 +531,15 @@ pub(super) fn resolve_workspace(
                 .then(|| apply_tail(&[String::from("crate")], &parts[1..]).into_resolved())?
         };
         for file in files.iter_mut().filter(|f| f.language == rust_id) {
+            let is_non_prod = !file.is_test_file()
+                && only
+                    .non_prod_targets
+                    .contains(&canonical_rel_path(&file.relative_path));
+            let mod_path = is_non_prod.then(|| file.module_path.clone());
             let mut h = WorkspaceFileMut::new(file);
+            if let Some(mp) = mod_path {
+                h.set_identity(FileRole::IntegrationTest, mp);
+            }
             h.visit_imports_mut(|imp| {
                 if imp.resolved_module.is_none()
                     && let Some(r) = imp.raw_specifier.as_deref().and_then(remap)
@@ -583,15 +562,4 @@ pub(super) fn resolve_workspace(
         return;
     }
     CargoWorkspace::from_scanned(scanned, fs).resolve_all(files, rust_id, conv);
-}
-
-fn extract_string_list(val: Option<&Value>) -> Vec<String> {
-    val.and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(|s| s.trim().trim_start_matches("./").trim_end_matches('/'))
-        .filter(|s| !s.is_empty())
-        .map(String::from)
-        .collect()
 }

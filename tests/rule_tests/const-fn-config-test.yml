@@ -18,6 +18,16 @@ valid:
     fn default_config() -> Config {
         Config::new(1.0)
     }
+  - |
+    struct GlobSet {
+        len: usize,
+    }
+
+    impl GlobSet {
+        pub const fn empty() -> GlobSet {
+            GlobSet { len: 0 }
+        }
+    }
 invalid:
   - |
     const fn primary_weight() -> f32 {

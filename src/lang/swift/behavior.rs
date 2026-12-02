@@ -91,11 +91,18 @@ impl<'a> SwiftBehavior<'a> {
                     .children()
                     .find(|c| c.kind() == "simple_identifier")
                     .map(|id| id.text().trim().to_string());
-                if matches!(macro_name.as_deref(), Some("expect" | "require")) {
-                    self.inspect_swift_testing_assertion(
+                match macro_name.as_deref() {
+                    Some("expect" | "require") => self.inspect_swift_testing_assertion(
                         node,
                         macro_name.as_deref() == Some("require"),
-                    );
+                    ),
+                    Some(
+                        "file" | "fileID" | "filePath" | "line" | "column" | "function"
+                        | "dsohandle" | "selector" | "keyPath" | "available" | "unavailable"
+                        | "warning" | "error" | "colorLiteral" | "imageLiteral" | "fileLiteral",
+                    )
+                    | None => {}
+                    Some(_) => self.facts.mark_opaque_assertion_site(),
                 }
                 false
             }
@@ -129,52 +136,16 @@ impl<'a> SwiftBehavior<'a> {
         let obj = target.text();
         let obj = obj.trim();
         if syntax::is_uppercase_ident(obj)
-            && !matches!(
-                obj,
-                "Self"
-                    | "Error"
-                    | "Swift"
-                    | "Issue"
-                    | "MainActor"
-                    | "Int"
-                    | "Int64"
-                    | "Int32"
-                    | "Int16"
-                    | "Int8"
-                    | "UInt"
-                    | "UInt64"
-                    | "UInt32"
-                    | "UInt16"
-                    | "UInt8"
-                    | "Double"
-                    | "Float"
-                    | "CGFloat"
-                    | "Decimal"
-                    | "Duration"
-                    | "String"
-                    | "Character"
-                    | "Bool"
-                    | "Array"
-                    | "Set"
-                    | "Dictionary"
-                    | "Optional"
-                    | "Result"
-                    | "Date"
-                    | "URL"
-                    | "URLSession"
-                    | "Data"
-                    | "UUID"
-                    | "Bundle"
-                    | "Calendar"
-                    | "Locale"
-                    | "TimeZone"
-                    | "ProcessInfo"
-                    | "DispatchQueue"
-                    | "FileManager"
-                    | "Task"
-                    | "NotificationCenter"
-                    | "UserDefaults"
+            && !concat!(
+                "Self Error Swift Issue MainActor Int Int64 Int32 Int16 Int8 ",
+                "UInt UInt64 UInt32 UInt16 UInt8 Double Float CGFloat Decimal ",
+                "Duration String Character Bool Array Set Dictionary Optional ",
+                "Result Date URL URLSession Data UUID Bundle Calendar Locale ",
+                "TimeZone ProcessInfo DispatchQueue FileManager Task ",
+                "NotificationCenter UserDefaults",
             )
+            .split(' ')
+            .any(|b| b == obj)
             && let Some(member) = syntax::extract_navigation_member(node)
             && member != "self"
         {

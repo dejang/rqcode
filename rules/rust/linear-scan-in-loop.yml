@@ -2,30 +2,383 @@ id: linear-scan-in-loop
 language: rust
 severity: error
 message: "Linear scan inside a loop is quadratic; index the collection or hoist the lookup."
+metadata:
+  skip_tests: true
 utils:
-  direct-scan:
+  loop-var-root:
+    any:
+      - kind: identifier
+        pattern: $ROOT
+      - kind: parenthesized_expression
+        has:
+          matches: loop-var-root
+      - kind: reference_expression
+        has:
+          field: value
+          matches: loop-var-root
+      - kind: field_expression
+        has:
+          field: value
+          matches: loop-var-root
+      - kind: call_expression
+        has:
+          field: function
+          kind: field_expression
+          has:
+            field: value
+            matches: loop-var-root
+  pattern-binds-root:
+    any:
+      - kind: identifier
+        pattern: $ROOT
+      - kind: shorthand_field_identifier
+        pattern: $ROOT
+      - has:
+          any:
+            - kind: identifier
+            - kind: shorthand_field_identifier
+          pattern: $ROOT
+          stopBy: end
+  pattern-binds-outer:
+    any:
+      - kind: identifier
+        pattern: $OUTER
+      - kind: shorthand_field_identifier
+        pattern: $OUTER
+      - has:
+          any:
+            - kind: identifier
+            - kind: shorthand_field_identifier
+          pattern: $OUTER
+          stopBy: end
+  pattern-binds-pred-id:
+    any:
+      - kind: identifier
+        pattern: $PRED_ID
+      - kind: shorthand_field_identifier
+        pattern: $PRED_ID
+      - has:
+          any:
+            - kind: identifier
+            - kind: shorthand_field_identifier
+          pattern: $PRED_ID
+          stopBy: end
+  enclosing-loop-body-block:
+    kind: block
+    inside:
+      any:
+        - kind: for_expression
+        - kind: while_expression
+        - kind: loop_expression
+      field: body
+  loop-header-binds-root:
+    any:
+      - kind: for_expression
+        has:
+          field: pattern
+          matches: pattern-binds-root
+      - kind: while_expression
+        has:
+          field: condition
+          kind: let_condition
+          has:
+            field: pattern
+            matches: pattern-binds-root
+  loop-header-binds-outer:
+    any:
+      - kind: for_expression
+        has:
+          field: pattern
+          matches: pattern-binds-outer
+      - kind: while_expression
+        has:
+          field: condition
+          kind: let_condition
+          has:
+            field: pattern
+            matches: pattern-binds-outer
+  enclosing-loop-binds-outer:
+    inside:
+      kind: block
+      inside:
+        field: body
+        matches: loop-header-binds-outer
+      stopBy:
+        any:
+          - matches: enclosing-loop-body-block
+          - kind: while_expression
+  enclosing-loop-binds-root:
+    any:
+      - inside:
+          kind: block
+          inside:
+            field: body
+            matches: loop-header-binds-root
+          stopBy:
+            any:
+              - matches: enclosing-loop-body-block
+              - kind: while_expression
+      - inside:
+          kind: block
+          inside:
+            any:
+              - kind: for_expression
+              - kind: while_expression
+            field: body
+          has:
+            any:
+              - kind: let_declaration
+              - kind: let_condition
+            all:
+              - has:
+                  field: pattern
+                  matches: pattern-binds-root
+              - has:
+                  field: value
+                  all:
+                    - not:
+                        has:
+                          kind: range_expression
+                          stopBy: end
+                    - any:
+                        - kind: identifier
+                          pattern: $OUTER
+                          matches: enclosing-loop-binds-outer
+                        - has:
+                            kind: identifier
+                            pattern: $OUTER
+                            matches: enclosing-loop-binds-outer
+                            stopBy:
+                              kind: closure_expression
+            stopBy:
+              matches: nested-control-boundary
+          stopBy:
+            any:
+              - matches: enclosing-loop-body-block
+              - kind: while_expression
+  expr-indexed-by-outer:
+    any:
+      - kind: index_expression
+        all:
+          - not:
+              has:
+                kind: range_expression
+                stopBy: end
+          - has:
+              kind: identifier
+              pattern: $OUTER
+              matches: enclosing-loop-binds-outer
+              stopBy:
+                kind: closure_expression
+      - kind: call_expression
+        has:
+          field: arguments
+          has:
+            kind: identifier
+            pattern: $OUTER
+            matches: enclosing-loop-binds-outer
+            stopBy:
+              kind: closure_expression
+      - kind: reference_expression
+        has:
+          field: value
+          matches: expr-indexed-by-outer
+      - kind: field_expression
+        has:
+          field: value
+          matches: expr-indexed-by-outer
+  in-enclosing-loop:
+    any:
+      - inside:
+          kind: for_expression
+          field: body
+          stopBy: end
+      - inside:
+          kind: while_expression
+          stopBy: end
+      - inside:
+          kind: loop_expression
+          stopBy: end
+  direct-scan-pattern:
     any:
       - pattern: $C.iter().find($$$)
       - pattern: $C.iter().position($$$)
       - pattern: $C.iter().rposition($$$)
       - pattern: $C.iter().any($$$)
       - pattern: $C.iter().all($$$)
+      - pattern: $C.iter().filter($$$)
       - pattern: $C.into_iter().find($$$)
       - pattern: $C.into_iter().position($$$)
+      - pattern: $C.into_iter().rposition($$$)
       - pattern: $C.into_iter().any($$$)
+      - pattern: $C.into_iter().all($$$)
+      - pattern: $C.into_iter().filter($$$)
+  loop-invariant-fixed-point-filter:
+    all:
+      - any:
+          - pattern: $C.iter().filter($$$)
+          - pattern: $C.into_iter().filter($$$)
+      - inside:
+          kind: for_expression
+          field: value
+      - inside:
+          kind: block
+          inside:
+            kind: loop_expression
+            field: body
+          stopBy:
+            matches: enclosing-loop-body-block
+      - not:
+          has:
+            field: arguments
+            has:
+              kind: identifier
+              pattern: $PRED_ID
+              inside:
+                kind: block
+                inside:
+                  kind: loop_expression
+                  field: body
+                has:
+                  any:
+                    - kind: let_declaration
+                      has:
+                        field: pattern
+                        matches: pattern-binds-pred-id
+                    - kind: assignment_expression
+                      has:
+                        field: left
+                        any:
+                          - kind: identifier
+                            pattern: $PRED_ID
+                          - has:
+                              kind: identifier
+                              pattern: $PRED_ID
+                              stopBy: end
+                    - kind: compound_assignment_expr
+                      has:
+                        field: left
+                        any:
+                          - kind: identifier
+                            pattern: $PRED_ID
+                          - has:
+                              kind: identifier
+                              pattern: $PRED_ID
+                              stopBy: end
+                  stopBy: end
+                stopBy:
+                  matches: enclosing-loop-body-block
+              stopBy: end
+  direct-scan:
+    kind: call_expression
+    all:
+      - matches: direct-scan-pattern
+      - not:
+          all:
+            - matches: loop-var-root
+            - matches: enclosing-loop-binds-root
+      - not:
+          has:
+            field: function
+            has:
+              field: value
+              has:
+                field: function
+                has:
+                  field: value
+                  matches: expr-indexed-by-outer
+      - not:
+          matches: loop-invariant-fixed-point-filter
+  nested-control-boundary:
+    any:
+      - kind: for_expression
+      - kind: while_expression
+      - kind: loop_expression
+      - kind: closure_expression
+      - kind: function_item
+  equality-condition:
+    any:
+      - pattern: $LHS == $RHS
+      - pattern: $LHS != $RHS
+      - pattern: $LHS.eq($RHS)
+      - pattern: $LHS.eq_ignore_ascii_case($RHS)
+      - has:
+          any:
+            - pattern: $LHS == $RHS
+            - pattern: $LHS != $RHS
+            - pattern: $LHS.eq($RHS)
+            - pattern: $LHS.eq_ignore_ascii_case($RHS)
+          stopBy:
+            matches: nested-control-boundary
+  manual-scan-loop:
+    kind: for_expression
+    all:
+      - not:
+          has:
+            field: value
+            any:
+              - kind: array_expression
+              - kind: range_expression
+      - has:
+          field: body
+          any:
+            - has:
+                kind: if_expression
+                all:
+                  - has:
+                      field: condition
+                      matches: equality-condition
+                  - has:
+                      any:
+                        - kind: break_expression
+                        - kind: return_expression
+                      stopBy:
+                        matches: nested-control-boundary
+                stopBy:
+                  matches: nested-control-boundary
+            - all:
+                - has:
+                    kind: if_expression
+                    all:
+                      - has:
+                          field: condition
+                          matches: equality-condition
+                      - has:
+                          kind: continue_expression
+                          stopBy:
+                            matches: nested-control-boundary
+                    stopBy:
+                      matches: nested-control-boundary
+                - has:
+                    any:
+                      - kind: break_expression
+                      - kind: return_expression
+                    stopBy:
+                      matches: nested-control-boundary
+      - not:
+          all:
+            - has:
+                field: value
+                matches: loop-var-root
+            - matches: enclosing-loop-binds-root
+      - not:
+          has:
+            field: value
+            matches: expr-indexed-by-outer
   helper-scan-call:
     kind: call_expression
     all:
       - has:
           field: function
-          any:
-            - kind: identifier
+          kind: identifier
+          pattern: $FN
+      - not:
+          inside:
+            kind: function_item
+            has:
+              field: name
               pattern: $FN
-            - kind: field_expression
-              has:
-                field: field
-                kind: field_identifier
-                pattern: $FN
+            stopBy: end
       - inside:
           kind: source_file
           has:
@@ -37,28 +390,28 @@ utils:
               - has:
                   field: body
                   has:
-                    matches: direct-scan
+                    matches: direct-scan-pattern
                     stopBy: end
             stopBy: end
           stopBy: end
 rule:
-  any:
-    - matches: direct-scan
-    - matches: helper-scan-call
-  inside:
-    any:
-      - kind: for_expression
-      - kind: while_expression
-      - kind: loop_expression
-    stopBy: end
-  not:
-    inside:
-      kind: mod_item
-      follows:
-        kind: attribute_item
-        has:
-          kind: attribute
-          regex: cfg\(test\)
+  all:
+    - any:
+        - kind: call_expression
+        - kind: for_expression
+    - matches: in-enclosing-loop
+    - not:
+        inside:
+          kind: mod_item
+          follows:
+            kind: attribute_item
+            has:
+              kind: attribute
+              regex: cfg\(test\)
+              stopBy: end
+            stopBy: end
           stopBy: end
-        stopBy: end
-      stopBy: end
+    - any:
+        - matches: direct-scan
+        - matches: manual-scan-loop
+        - matches: helper-scan-call

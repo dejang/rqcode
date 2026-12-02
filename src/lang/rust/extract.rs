@@ -1,5 +1,6 @@
 use super::body::BodyWalker;
 use super::imports::RustImportExtractor;
+use super::manifest::is_cfg_test_attr;
 use super::syntax;
 use super::{RustConventions, TsNode};
 use crate::ast::item::{
@@ -8,13 +9,14 @@ use crate::ast::item::{
     Visibility,
 };
 use crate::ast::{BarrelKind, FileAst, FileRole, ModulePath, SyntaxTree};
-use crate::lang::common::FunctionHeader;
+use crate::lang::common::{FunctionHeader, is_comment_kind};
 use std::collections::HashSet;
 
 pub(super) struct RustExtractor<'a> {
     tree: &'a SyntaxTree,
     conventions: &'a RustConventions,
     module_path: ModulePath,
+    has_opaque_surface: bool,
     module_decls: Vec<ModuleDecl>,
     external_modules: HashSet<String>,
     inline_mods: Vec<String>,
@@ -36,6 +38,7 @@ impl<'a> RustExtractor<'a> {
             tree,
             conventions,
             module_path,
+            has_opaque_surface: false,
             module_decls: Vec::new(),
             external_modules: HashSet::new(),
             inline_mods: Vec::new(),
@@ -67,6 +70,7 @@ impl<'a> RustExtractor<'a> {
             member_separator: self.tree.language().member_separator(),
             role,
             barrel_kind: BarrelKind::None,
+            has_opaque_surface: self.has_opaque_surface,
             module_decls: self.module_decls,
             imports: self.imports,
             exports: self.exports,
@@ -83,7 +87,6 @@ impl<'a> RustExtractor<'a> {
     fn walk_item_list(&mut self, container: &TsNode<'a>, in_test_module: bool) {
         let mut pending_attrs: Vec<String> = Vec::new();
         let mut pending_has_cfg_test = false;
-        let mut compact_attr = String::new();
 
         for child in container.children() {
             let kind = child.kind();
@@ -91,9 +94,7 @@ impl<'a> RustExtractor<'a> {
             match kind.as_ref() {
                 "attribute_item" => {
                     let text = child.text();
-                    compact_attr.clear();
-                    compact_attr.extend(text.chars().filter(|c| !c.is_whitespace()));
-                    if compact_attr.contains("cfg(test)") {
+                    if is_cfg_test_attr(&text) {
                         pending_has_cfg_test = true;
                     }
                     pending_attrs.push(text.into_owned());
@@ -129,6 +130,16 @@ impl<'a> RustExtractor<'a> {
                 "const_item" | "static_item" => {
                     if !item_in_test && let Some(val) = child.field("value") {
                         syntax::collect_leaf_idents(&val, &mut self.top_level_idents);
+                    }
+                }
+                "macro_invocation" => {
+                    if !item_in_test
+                        && child
+                            .children()
+                            .find(|c| c.kind() == "token_tree")
+                            .is_some_and(|tt| token_tree_declares_surface(&tt))
+                    {
+                        self.has_opaque_surface = true;
                     }
                 }
                 "mod_item" => {
@@ -363,14 +374,11 @@ impl<'a> RustExtractor<'a> {
 
         let mut pending_attrs = Vec::new();
         let mut pending_has_cfg_test = false;
-        let mut compact_attr = String::new();
         for child in body.children() {
             match child.kind().as_ref() {
                 "attribute_item" => {
                     let text = child.text();
-                    compact_attr.clear();
-                    compact_attr.extend(text.chars().filter(|c| !c.is_whitespace()));
-                    if compact_attr.contains("cfg(test)") {
+                    if is_cfg_test_attr(&text) {
                         pending_has_cfg_test = true;
                     }
                     pending_attrs.push(text.into_owned());
@@ -415,6 +423,9 @@ impl<'a> RustExtractor<'a> {
         let is_interface_impl = interface_name.is_some();
         let interface_name =
             interface_name.filter(|r| !matches!(r, TypeRef::Named(s) if s.is_empty()));
+        let is_extern_abi = node.children().any(|c| {
+            c.kind() == "function_modifiers" && c.children().any(|m| m.kind() == "extern_modifier")
+        });
 
         let role = if syntax::has_test_attr(attrs) {
             FunctionRole::Test
@@ -439,22 +450,41 @@ impl<'a> RustExtractor<'a> {
             .map(|tr| scope.normalize_type_ref(tr));
 
         let body = BodyWalker::new(self.tree, scope).extract(node.field("body"), attrs);
-        Some(body.into_function_decl(
-            FunctionHeader {
-                name,
-                owner_type,
-                is_interface_impl,
-                interface_name,
-                self_receiver,
-                visibility,
-                explicit_visibility: syntax::has_explicit_visibility(node),
-                export_binding: ExportBinding::Standard,
-                is_lifecycle: false,
-                role,
-                params,
-                return_type,
-            },
-            self.tree.node_span(node),
-        ))
+        Some(
+            body.into_function_decl(
+                FunctionHeader {
+                    name,
+                    owner_type,
+                    is_interface_impl,
+                    interface_name,
+                    self_receiver,
+                    visibility,
+                    explicit_visibility: syntax::has_explicit_visibility(node),
+                    export_binding: ExportBinding::Standard,
+                    is_lifecycle: false,
+                    role,
+                    params,
+                    return_type,
+                },
+                self.tree.node_span(node),
+            )
+            .with_extern_abi(is_extern_abi),
+        )
     }
+}
+
+fn token_tree_declares_surface(node: &TsNode<'_>) -> bool {
+    let kind = node.kind();
+    if is_comment_kind(kind.as_ref())
+        || matches!(
+            kind.as_ref(),
+            "string_literal" | "raw_string_literal" | "char_literal"
+        )
+    {
+        return false;
+    }
+    if node.is_leaf() {
+        return matches!(node.text().as_ref(), "mod" | "use");
+    }
+    node.children().any(|c| token_tree_declares_surface(&c))
 }

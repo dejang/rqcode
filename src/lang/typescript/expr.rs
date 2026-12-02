@@ -115,6 +115,12 @@ pub(super) fn infer_expr_origin(
                     {
                         return ExprOrigin::of_type(Some(ty));
                     }
+                    if !callee.is_empty()
+                        && let Some(recv) =
+                            infer_expr_origin(&obj, namespace_imports).into_call_receiver()
+                    {
+                        return ExprOrigin::of_call(Some(recv), callee, CallKind::Method);
+                    }
                     ExprOrigin::default()
                 }
                 _ => ExprOrigin::default(),
@@ -199,11 +205,7 @@ impl<'a, 'b> TsBodyContext<'a, 'b> {
                 let base = self.extract_expr_receiver(&cur)?;
                 Some(CallReceiver::field_path(base, fields))
             }
-            _ => match infer_expr_origin(&unwrapped, self.namespace_imports).into_type() {
-                Some(TypeRef::SelfType) => Some(CallReceiver::SelfType),
-                Some(TypeRef::Named(name)) => Some(CallReceiver::Named(name)),
-                None => None,
-            },
+            _ => infer_expr_origin(&unwrapped, self.namespace_imports).into_call_receiver(),
         }
     }
 

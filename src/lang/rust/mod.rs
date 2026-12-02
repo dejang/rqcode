@@ -5,6 +5,7 @@ mod expr;
 mod extract;
 mod imports;
 mod macro_tokens;
+mod manifest;
 mod normalize;
 mod syntax;
 mod workspace;
@@ -12,15 +13,17 @@ mod workspace;
 use self::extract::RustExtractor;
 use crate::ast::{
     CommentStyle, FileAst, FileRole, LanguageGrammar, LanguageId, LanguageSpec, ModulePath,
-    SyntaxTree,
+    SyntaxTree, WorkspaceFileMut,
 };
+use crate::lang::workspace_util::canonical_rel_path;
 use crate::lang::{LanguageFrontend, common};
 use ast_grep_core::Node;
 use ast_grep_core::language::Language;
 use ast_grep_core::tree_sitter::{LanguageExt, StrDoc, TSLanguage};
 use ast_grep_language::Rust as AstGrepRust;
 use std::borrow::Cow;
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 type TsNode<'a> = Node<'a, StrDoc<LanguageSpec>>;
@@ -212,6 +215,70 @@ impl LanguageFrontend for RustFrontend {
 
     fn resolve_workspace(&self, manifest_root: Option<&Path>, files: &mut [FileAst]) {
         workspace::resolve_workspace(manifest_root, files, &self.conventions);
+        let rust_id = rust_language_spec().id();
+        let mut test_mods: HashSet<ModulePath> = HashSet::new();
+        let mut test_paths: HashSet<PathBuf> = HashSet::new();
+        loop {
+            for file in files.iter().filter(|f| f.language == rust_id) {
+                let file_is_test = file.is_test_file();
+                for decl in &file.module_decls {
+                    if !file_is_test && !decl.in_test_module {
+                        continue;
+                    }
+                    let target_mod = decl
+                        .resolved_module
+                        .clone()
+                        .unwrap_or_else(|| file.module_path.push(&decl.name));
+                    test_mods.insert(target_mod);
+                    if let Some(ref rel) = decl.resolved_file_path {
+                        test_paths.insert(canonical_rel_path(rel));
+                    }
+                }
+            }
+            let mut changed = false;
+            for file in files
+                .iter_mut()
+                .filter(|f| f.language == rust_id && !f.is_test_file())
+            {
+                let matches_mod = test_mods.contains(&file.module_path);
+                let matches_path = !test_paths.is_empty()
+                    && test_paths.contains(&canonical_rel_path(&file.relative_path));
+                if matches_mod || matches_path {
+                    let mod_path = file.module_path.clone();
+                    WorkspaceFileMut::new(file).set_identity(FileRole::UnitTest, mod_path);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Promote descendant submodules under any unit-test module directory (handles macro-wrapped
+        // `mod` declarations inside `src/.../tests/mod.rs` without expanding macros).
+        let test_unit_mods: HashSet<Vec<String>> = files
+            .iter()
+            .filter(|f| {
+                f.language == rust_id
+                    && f.role == FileRole::UnitTest
+                    && f.module_path.segments().len() >= 2
+            })
+            .map(|f| f.module_path.segments().to_vec())
+            .collect();
+        if !test_unit_mods.is_empty() {
+            for file in files
+                .iter_mut()
+                .filter(|f| f.language == rust_id && !f.is_test_file())
+            {
+                let segs = file.module_path.segments();
+                let has_test_ancestor =
+                    (2..segs.len()).any(|len| test_unit_mods.contains(&segs[..len]));
+                if has_test_ancestor {
+                    let mod_path = file.module_path.clone();
+                    WorkspaceFileMut::new(file).set_identity(FileRole::UnitTest, mod_path);
+                }
+            }
+        }
     }
 }
 

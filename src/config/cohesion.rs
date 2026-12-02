@@ -118,6 +118,21 @@ impl Default for CrossingConfig {
     }
 }
 
+/// Configuration for private-helper cohesion policies flattened under `[cohesion]`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HelperPolicyConfig {
+    pub flag_single_use_private_helper: bool,
+}
+
+impl Default for HelperPolicyConfig {
+    fn default() -> Self {
+        Self {
+            flag_single_use_private_helper: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CohesionConfig {
@@ -126,6 +141,8 @@ pub struct CohesionConfig {
     pub min_external_modules: usize,
     pub flag_external_field_mutation: bool,
     pub flag_test_scatter: bool,
+    #[serde(flatten)]
+    pub helpers: HelperPolicyConfig,
     pub boundaries: ModuleBoundaryConfig,
     pub type_cohesion: TypeCohesionConfig,
     pub feature_envy: FeatureEnvyConfig,
@@ -142,6 +159,7 @@ impl Default for CohesionConfig {
             min_external_modules: 2,
             flag_external_field_mutation: true,
             flag_test_scatter: true,
+            helpers: HelperPolicyConfig::default(),
             boundaries: ModuleBoundaryConfig::default(),
             type_cohesion: TypeCohesionConfig::default(),
             feature_envy: FeatureEnvyConfig::default(),

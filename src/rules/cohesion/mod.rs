@@ -2,6 +2,7 @@ mod boundaries;
 mod feature_envy;
 mod graph;
 pub mod lexical;
+mod single_use;
 pub mod type_cohesion;
 
 use crate::ast::ModulePath;
@@ -26,6 +27,7 @@ pub enum CohesionRuleId {
     LowCohesionType,
     FeatureEnvy,
     ArchitecturalCrossing,
+    SingleUsePrivateHelper,
 }
 
 struct DiagnosticText {
@@ -48,6 +50,7 @@ impl CohesionRuleId {
             Self::LowCohesionType => "low-cohesion-type",
             Self::FeatureEnvy => "feature-envy",
             Self::ArchitecturalCrossing => "architectural-crossing",
+            Self::SingleUsePrivateHelper => "single-use-private-helper",
         }
     }
 
@@ -80,7 +83,7 @@ impl CohesionRuleId {
 /// - cyclic dependencies and high fan-in/fan-out crossings between non-ancestor modules
 /// - leaky internal type boundaries (mutable reference bags and external field reach-in)
 /// - stateless methods that neither take an instance receiver nor return an instance of the owner type
-/// - barrel re-export modules, low-cohesion types, and feature-envious methods
+/// - barrel re-export modules, low-cohesion types, feature-envious methods, and single-use private helpers
 pub struct CohesionRule;
 
 impl Rule for CohesionRule {
@@ -89,7 +92,7 @@ impl Rule for CohesionRule {
     }
 
     fn description(&self) -> &'static str {
-        "Detects scattered type helpers, external field mutation, split methods, scattered tests, cyclic modules, architectural crossings, leaky boundaries, stateless methods, barrel modules, low-cohesion types, and feature envy"
+        "Detects scattered type helpers, external field mutation, split methods, scattered tests, cyclic modules, architectural crossings, leaky boundaries, stateless methods, barrel modules, low-cohesion types, feature envy, and single-use private helpers"
     }
 
     fn check(&self, codebase: &Codebase, config: &Config) -> Vec<Diagnostic> {
@@ -115,6 +118,13 @@ impl Rule for CohesionRule {
         }
         if cfg.boundaries.barrels.flag_barrel_modules {
             diagnostics.extend(boundaries::check_barrel_modules(codebase, cfg));
+        }
+        if cfg.helpers.flag_single_use_private_helper
+            && !config
+                .ast_grep
+                .is_rule_disabled(CohesionRuleId::SingleUsePrivateHelper.as_str())
+        {
+            diagnostics.extend(single_use::check_single_use_private_helpers(codebase, cfg));
         }
         let checker = CohesionChecker::new(codebase, cfg);
         let external_mutations = checker.check_external_field_mutations(&mut diagnostics);

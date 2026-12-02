@@ -2,6 +2,8 @@ id: collect-in-loop
 language: rust
 severity: error
 message: "Do not materialise a collection per iteration; traverse the iterator or reuse a buffer."
+metadata:
+  skip_tests: true
 utils:
   direct-collect:
     any:
@@ -39,6 +41,13 @@ utils:
           field: function
           kind: identifier
           pattern: $FN
+      - not:
+          inside:
+            kind: function_item
+            has:
+              field: name
+              pattern: $FN
+            stopBy: end
       - inside:
           kind: source_file
           has:
@@ -57,12 +66,24 @@ utils:
             stopBy: end
           stopBy: end
 rule:
-  any:
-    - matches: direct-collect
-    - matches: helper-collect-call
-  inside:
-    any:
-      - kind: for_expression
-      - kind: while_expression
-      - kind: loop_expression
-    stopBy: end
+  all:
+    - inside:
+        any:
+          - kind: for_expression
+          - kind: while_expression
+          - kind: loop_expression
+        stopBy: end
+    - not:
+        inside:
+          kind: mod_item
+          follows:
+            kind: attribute_item
+            has:
+              kind: attribute
+              regex: cfg\(test\)
+              stopBy: end
+            stopBy: end
+          stopBy: end
+    - any:
+        - matches: direct-collect
+        - matches: helper-collect-call

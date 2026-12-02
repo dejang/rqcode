@@ -1,13 +1,13 @@
 use super::model::{FileId, FuncId, IndexedFunc, IndexedType, TypeId};
 use crate::ast::item::{
     CallKind, CallReceiver, ExportDecl, ExportOrigin, ImportDecl, ImportKind, ImportOrigin,
-    ImportTargetScope, LocalBinding, ModuleDecl, Visibility,
+    ImportTargetScope, ModuleDecl, Visibility,
 };
 use crate::ast::{FileAst, LanguageId, ModulePath};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-pub(super) enum VisitKey {
+enum VisitKey {
     Named(ModulePath, String),
     Subtree(ModulePath, String),
     Default(ModulePath),
@@ -232,30 +232,31 @@ impl<'a> FuncIndex<'a> {
             .or_else(|| self.resolve_in_module(&caller.module_path, name, ctx))
     }
 
-    pub(super) fn resolve_binding_init(
+    pub(super) fn resolve_call_target(
         &self,
         caller: &IndexedFunc,
         owner_tid: Option<TypeId>,
-        binding: &LocalBinding,
-        seen: &mut HashSet<VisitKey>,
+        receiver: Option<&CallReceiver>,
+        target_name: &str,
+        call_kind: Option<CallKind>,
     ) -> Option<FuncId> {
-        let init_name = binding.init_callee.as_deref()?;
-        let mut ctx = self.make_ctx(caller, seen);
+        let mut seen = HashSet::new();
+        let mut ctx = self.make_ctx(caller, &mut seen);
         if let Some(tid) = owner_tid {
-            return self.resolve_method(tid, init_name, &ctx);
+            return self.resolve_method(tid, target_name, &ctx);
         }
-        match binding.init_receiver.as_ref() {
-            None if binding.init_call_kind == Some(CallKind::SameModule) => {
-                self.resolve_same_module(caller, init_name, &mut ctx)
+        match receiver {
+            None if call_kind == Some(CallKind::SameModule) => {
+                self.resolve_same_module(caller, target_name, &mut ctx)
             }
-            None if matches!(binding.init_call_kind, None | Some(CallKind::Free)) => {
-                self.resolve_free(caller, init_name, &mut ctx)
+            None if matches!(call_kind, None | Some(CallKind::Free)) => {
+                self.resolve_free(caller, target_name, &mut ctx)
             }
             Some(CallReceiver::Module(m)) => {
-                self.resolve_target(m, ImportTargetScope::ExactModule, init_name, &mut ctx)
+                self.resolve_target(m, ImportTargetScope::ExactModule, target_name, &mut ctx)
             }
-            Some(CallReceiver::Named(ns)) if binding.init_call_kind == Some(CallKind::Scoped) => {
-                self.resolve_scoped_namespace(caller, ns, init_name, &mut ctx)
+            Some(CallReceiver::Named(ns)) if call_kind == Some(CallKind::Scoped) => {
+                self.resolve_scoped_namespace(caller, ns, target_name, &mut ctx)
             }
             _ => None,
         }

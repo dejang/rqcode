@@ -321,6 +321,10 @@ pub struct FileAst {
     pub role: FileRole,
     /// Classification of whether this file acts as a barrel module.
     pub barrel_kind: BarrelKind,
+    /// Whether this file contains top-level opaque surface constructs (e.g., macro-wrapped
+    /// module/export declarations or dynamic export assignments) whose full public surface
+    /// cannot be statically enumerated without macro expansion or dynamic evaluation.
+    pub has_opaque_surface: bool,
     pub module_decls: Vec<ModuleDecl>,
     pub imports: Vec<ImportDecl>,
     pub exports: Vec<ExportDecl>,
@@ -437,19 +441,19 @@ impl<'a> WorkspaceFileMut<'a> {
                 rewrite_tail(owner, in_test);
             }
             for call in &mut func.calls {
-                if call.kind == CallKind::Scoped
-                    && let Some(CallReceiver::Named(raw)) = &mut call.receiver
-                    && let Some(next) = rewrite_prefix(raw, in_test)
-                {
-                    *raw = next;
+                if let Some(ref mut recv) = call.receiver {
+                    rewrite_call_receiver(
+                        recv,
+                        call.kind == CallKind::Scoped,
+                        sep,
+                        in_test,
+                        rewrite_prefix,
+                    );
                 }
             }
             for binding in &mut func.local_bindings {
-                if let Some(CallReceiver::Named(raw)) = &mut binding.init_receiver
-                    && raw.contains(sep)
-                    && let Some(next) = rewrite_prefix(raw, in_test)
-                {
-                    *raw = next;
+                if let Some(ref mut recv) = binding.init_receiver {
+                    rewrite_call_receiver(recv, false, sep, in_test, rewrite_prefix);
                 }
             }
             for ident in &mut func.scoped_ident_refs {
@@ -500,6 +504,39 @@ impl<'a> WorkspaceFileMut<'a> {
                 }
             }
         }
+    }
+}
+
+fn rewrite_call_receiver(
+    recv: &mut CallReceiver,
+    allow_unqualified: bool,
+    sep: &str,
+    in_test: bool,
+    rewrite_prefix: &impl Fn(&str, bool) -> Option<String>,
+) {
+    match recv {
+        CallReceiver::Named(raw) => {
+            if (allow_unqualified || raw.contains(sep))
+                && let Some(next) = rewrite_prefix(raw, in_test)
+            {
+                *raw = next;
+            }
+        }
+        CallReceiver::FieldPath { base, .. } => {
+            rewrite_call_receiver(base, false, sep, in_test, rewrite_prefix);
+        }
+        CallReceiver::CallResult { receiver, kind, .. } => {
+            if let Some(inner) = receiver.as_deref_mut() {
+                rewrite_call_receiver(
+                    inner,
+                    *kind == CallKind::Scoped,
+                    sep,
+                    in_test,
+                    rewrite_prefix,
+                );
+            }
+        }
+        CallReceiver::SelfInstance | CallReceiver::SelfType | CallReceiver::Module(_) => {}
     }
 }
 

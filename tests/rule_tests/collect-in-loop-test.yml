@@ -12,6 +12,24 @@ valid:
             scratch.extend(chunk.rows.iter().copied());
         }
     }
+  - |
+    fn walk(nodes: &[Vec<u32>], idx: usize) -> Vec<u32> {
+        if idx == 0 {
+            return nodes[0].iter().copied().collect();
+        }
+        for i in 0..idx {
+            let _ = walk(nodes, i);
+        }
+        Vec::new()
+    }
+  - |
+    #[test]
+    fn standalone_test_collect() {
+        let chunks = [[1, 2], [3, 4]];
+        for chunk in &chunks {
+            let _rows: Vec<u32> = chunk.iter().copied().collect();
+        }
+    }
 invalid:
   - |
     fn probe(chunks: &[Chunk]) {

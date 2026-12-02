@@ -1,7 +1,8 @@
 use super::body::{SwiftBodyContext, SwiftBodyWalker};
 use super::{SwiftConventions, SwiftNode, expr, syntax};
 use crate::ast::item::{
-    ExportBinding, FunctionDecl, FunctionRole, ParamAccess, ParamDecl, TypeKind, TypeRef, Visibility,
+    ExportBinding, FunctionDecl, FunctionRole, ParamAccess, ParamDecl, TypeKind, TypeRef,
+    Visibility,
 };
 use crate::ast::{FileRole, SyntaxTree};
 use crate::lang::common::FunctionHeader;
@@ -210,7 +211,13 @@ impl<'a> SwiftTypeIndex<'a> {
         visibility: Visibility,
     ) -> Option<FunctionDecl> {
         let computed = binding.computed_value.clone()?;
-        self.build_property_accessor(node, binding, computed, ctx, (visibility, false, Some(ParamAccess::SharedRef)))
+        self.build_property_accessor(
+            node,
+            binding,
+            computed,
+            ctx,
+            (visibility, false, Some(ParamAccess::SharedRef)),
+        )
     }
 
     pub(super) fn build_property_observer(
@@ -223,7 +230,13 @@ impl<'a> SwiftTypeIndex<'a> {
     ) -> Option<FunctionDecl> {
         let observer = binding.observer_block.clone()?;
         let self_recv = (!is_static).then_some(ParamAccess::MutableRef);
-        self.build_property_accessor(node, binding, observer, ctx, (visibility, is_static, self_recv))
+        self.build_property_accessor(
+            node,
+            binding,
+            observer,
+            ctx,
+            (visibility, is_static, self_recv),
+        )
     }
 
     fn build_property_accessor(
@@ -402,7 +415,8 @@ impl<'a> SwiftTypeIndex<'a> {
                 interface_name: None,
                 self_receiver,
                 visibility,
-                explicit_visibility: is_init && syntax::extract_visibility_explicit(node, ctx.default_vis).1,
+                explicit_visibility: is_init
+                    && syntax::extract_visibility_explicit(node, ctx.default_vis).1,
                 export_binding: ExportBinding::Standard,
                 is_lifecycle: true,
                 role: member_role(ctx.in_test_context),
@@ -514,26 +528,30 @@ impl<'a> SwiftTypeIndex<'a> {
         } else {
             FunctionRole::Production
         };
+        let (visibility, explicit_visibility) =
+            syntax::extract_visibility_explicit(node, Visibility::Internal);
         let body = SwiftBodyWalker::new(self.tree, self.body_context(None, false, &param_names))
             .extract(node.field("body"));
-
-        Some(body.into_function_decl(
-            FunctionHeader {
-                name,
-                owner_type: None,
-                is_interface_impl: false,
-                interface_name: None,
-                self_receiver: None,
-                visibility: syntax::extract_visibility(node, Visibility::Internal),
-                explicit_visibility: syntax::extract_visibility_explicit(node, Visibility::Internal).1,
-                export_binding: ExportBinding::Standard,
-                is_lifecycle: false,
-                role,
-                params,
-                return_type,
-            },
-            self.tree.node_span(node),
-        ))
+        Some(
+            body.into_function_decl(
+                FunctionHeader {
+                    name,
+                    owner_type: None,
+                    is_interface_impl: false,
+                    interface_name: None,
+                    self_receiver: None,
+                    visibility,
+                    explicit_visibility,
+                    export_binding: ExportBinding::Standard,
+                    is_lifecycle: false,
+                    role,
+                    params,
+                    return_type,
+                },
+                self.tree.node_span(node),
+            )
+            .with_extern_abi(syntax::has_attribute(node, "_cdecl")),
+        )
     }
 
     fn body_context<'b>(
@@ -542,21 +560,15 @@ impl<'a> SwiftTypeIndex<'a> {
         is_static_method: bool,
         param_names: &'b [String],
     ) -> SwiftBodyContext<'b> {
-        let owner_methods = owner_name.and_then(|name| {
-            self.type_methods.get(name).or_else(|| {
-                let simple = name.rsplit("::").next().unwrap_or(name);
-                self.type_methods.get(simple)
+        let lookup = |map: &'b HashMap<String, HashSet<String>>| {
+            owner_name.and_then(|name| {
+                map.get(name)
+                    .or_else(|| map.get(name.rsplit("::").next().unwrap_or(name)))
             })
-        });
-        let owner_properties = owner_name.and_then(|name| {
-            self.type_properties.get(name).or_else(|| {
-                let simple = name.rsplit("::").next().unwrap_or(name);
-                self.type_properties.get(simple)
-            })
-        });
+        };
         SwiftBodyContext::new(
-            owner_methods,
-            owner_properties,
+            lookup(&self.type_methods),
+            lookup(&self.type_properties),
             &self.conventions.transparent_type_wrappers,
             is_static_method,
             param_names,
