@@ -126,7 +126,8 @@ impl<'a, 'idx> SwiftMemberBuilder<'a, 'idx> {
             .and_then(|t| syntax::extract_type_ref(t, &self.conventions.transparent_type_wrappers));
         let body = SwiftBodyWalker::new(
             self.tree,
-            self.index.body_context(Some(ctx.owner_name), is_static, &[]),
+            self.index
+                .body_context(Some(ctx.owner_name), is_static, &[]),
         )
         .extract(Some(body_node));
         let decl = body
@@ -238,9 +239,7 @@ impl<'a, 'idx> SwiftMemberBuilder<'a, 'idx> {
 
         let member_kind = if is_static
             && !name.is_empty()
-            && !name
-                .chars()
-                .any(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !name.chars().any(|c| c.is_ascii_alphanumeric() || c == '_')
         {
             MemberKind::StaticOperator
         } else {
@@ -329,8 +328,7 @@ impl<'a, 'idx> SwiftMemberBuilder<'a, 'idx> {
     ) -> Option<FunctionDecl> {
         let name = member.field("name")?.text().into_owned();
         let prefix = self.conventions.xctest_method_prefix.as_str();
-        let params =
-            args::extract_parameters(member, &self.conventions.transparent_type_wrappers);
+        let params = args::extract_parameters(member, &self.conventions.transparent_type_wrappers);
         param_names.clear();
         param_names.extend(params.iter().map(|p| p.name.clone()));
         let is_static = syntax::is_static_or_class_member(member);
@@ -380,9 +378,11 @@ impl<'a, 'idx> SwiftMemberBuilder<'a, 'idx> {
         body_node: Option<SwiftNode<'a>>,
     ) -> FunctionDecl {
         let param_names: Vec<String> = params.iter().map(|p| p.name.clone()).collect();
-        let body =
-            SwiftBodyWalker::new(self.tree, self.index.body_context(None, false, &param_names))
-                .extract(body_node);
+        let body = SwiftBodyWalker::new(
+            self.tree,
+            self.index.body_context(None, false, &param_names),
+        )
+        .extract(body_node);
         body.into_function_decl(
             FunctionHeader {
                 name,
@@ -425,9 +425,11 @@ impl<'a, 'idx> SwiftMemberBuilder<'a, 'idx> {
         };
         let (visibility, explicit_visibility) =
             syntax::extract_visibility_explicit(node, Visibility::Internal);
-        let body =
-            SwiftBodyWalker::new(self.tree, self.index.body_context(None, false, &param_names))
-                .extract(node.field("body"));
+        let body = SwiftBodyWalker::new(
+            self.tree,
+            self.index.body_context(None, false, &param_names),
+        )
+        .extract(node.field("body"));
         Some(
             body.into_function_decl(
                 FunctionHeader {

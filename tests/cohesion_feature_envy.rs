@@ -18,7 +18,8 @@ fn fe_config(
 
 fn invoice_fixture(lang: &str) -> &'static str {
     match lang {
-        "ts" => r"export class InvoiceLedger {
+        "ts" => {
+            r"export class InvoiceLedger {
     private invoiceSubtotal: number = 0;
     private invoiceTaxRate: number = 0;
     private invoiceDiscount: number = 0;
@@ -27,8 +28,10 @@ fn invoice_fixture(lang: &str) -> &'static str {
     invoiceDiscountCents(): number { return this.invoiceDiscount; }
     applyInvoiceCredit(credit: number): void { this.invoiceDiscount += credit; }
 }
-",
-        "swift" => r"public final class InvoiceLedger {
+"
+        }
+        "swift" => {
+            r"public final class InvoiceLedger {
     private var invoiceSubtotal: Int = 0
     private var invoiceTaxRate: Int = 0
     private var invoiceDiscount: Int = 0
@@ -38,8 +41,10 @@ fn invoice_fixture(lang: &str) -> &'static str {
     public func invoiceDiscountCents() -> Int { return self.invoiceDiscount }
     public func applyInvoiceCredit(_ credit: Int) { self.invoiceDiscount += credit }
 }
-",
-        _ => r"pub struct InvoiceLedger {
+"
+        }
+        _ => {
+            r"pub struct InvoiceLedger {
     pub invoice_subtotal: u64,
     pub invoice_tax_rate: u64,
     pub invoice_discount: u64,
@@ -51,7 +56,8 @@ impl InvoiceLedger {
     pub fn invoice_discount_cents(&self) -> u64 { self.invoice_discount }
     pub fn apply_invoice_credit(&mut self, credit: u64) { self.invoice_discount += credit; }
 }
-",
+"
+        }
     }
 }
 

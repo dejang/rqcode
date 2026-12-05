@@ -148,7 +148,10 @@ impl<'a> CallLayer<'a> {
         if func.decl.is_free_function() {
             self.free_file.insert((fid, mp.clone(), n.clone()), id);
             self.free_mod.insert((lang, mp.clone(), n.clone()), id);
-            self.free_name.entry((lang, n.clone())).or_default().push(id);
+            self.free_name
+                .entry((lang, n.clone()))
+                .or_default()
+                .push(id);
             if func.decl.export_binding.is_default() {
                 self.default_by_mod.insert((lang, mp), id);
             }

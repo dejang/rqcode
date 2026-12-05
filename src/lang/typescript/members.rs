@@ -6,8 +6,8 @@ use super::props::{self, ExtractedParams};
 use super::syntax;
 use crate::ast::item::{
     ConditionalGuard, ExportBinding, FieldDecl, FunctionDecl, FunctionRole, InterfaceImpl,
-    MemberKind,
-    ParamAccess, ParamDecl, SubclassPolicy, TypeDecl, TypeKind, TypeRef, TypeShape, Visibility,
+    MemberKind, ParamAccess, ParamDecl, SubclassPolicy, TypeDecl, TypeKind, TypeRef, TypeShape,
+    Visibility,
 };
 use crate::lang::common::FunctionHeader;
 
@@ -184,13 +184,12 @@ impl<'a, 'b> TsMemberExtractor<'a, 'b> {
             &extracted.default_exprs,
         );
 
-        let member_kind = if syntax::has_modifier_token(node, "get")
-            || syntax::has_modifier_token(node, "set")
-        {
-            MemberKind::PropertyAccessor
-        } else {
-            MemberKind::Regular
-        };
+        let member_kind =
+            if syntax::has_modifier_token(node, "get") || syntax::has_modifier_token(node, "set") {
+                MemberKind::PropertyAccessor
+            } else {
+                MemberKind::Regular
+            };
         let decl = body
             .into_function_decl(
                 FunctionHeader {

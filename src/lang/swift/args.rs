@@ -167,7 +167,9 @@ pub(super) fn extract_call_args(call_node: &SwiftNode<'_>) -> Option<Vec<CallArg
 fn is_callable_type_node(node: &SwiftNode<'_>) -> bool {
     match node.kind().as_ref() {
         "function_type" => true,
-        "type_annotation" => node.field("type").is_some_and(|t| is_callable_type_node(&t)),
+        "type_annotation" => node
+            .field("type")
+            .is_some_and(|t| is_callable_type_node(&t)),
         "optional_type" => node
             .field("wrapped")
             .is_some_and(|t| is_callable_type_node(&t)),

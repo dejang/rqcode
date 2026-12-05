@@ -386,7 +386,10 @@ export class SmtpMailer {
             "runHandler(): void { this.handlers[0](); }",
         ),
         ("external_call", "flush(): void { this.sink.write(); }"),
-        ("external_call_same_name_as_self_query", "callSinkIsZero(): boolean { return this.sink.isZero(); }"),
+        (
+            "external_call_same_name_as_self_query",
+            "callSinkIsZero(): boolean { return this.sink.isZero(); }",
+        ),
         (
             "stored_closure_self_call",
             "callClosure(): void { this.onFlush(); }",

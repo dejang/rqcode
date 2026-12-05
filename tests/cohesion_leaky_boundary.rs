@@ -203,4 +203,3 @@ fn leaky_module_boundary_exempts_swift_default_internal_but_flags_explicit_inter
     assert_eq!(diags_for(&explicit_diags, "leaky-module-boundary").len(), 1);
     Ok(())
 }
-

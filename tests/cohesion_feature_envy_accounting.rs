@@ -193,8 +193,7 @@ impl SmtpMailer {
 }
 
 #[test]
-fn feature_envy_counts_ts_self_getters_with_firing_control()
--> Result<(), Box<dyn Error>> {
+fn feature_envy_counts_ts_self_getters_with_firing_control() -> Result<(), Box<dyn Error>> {
     let cfg = cohesion_only_config();
 
     // 1. TS self getter counts in A_self:

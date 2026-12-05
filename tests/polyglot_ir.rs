@@ -1,9 +1,9 @@
 use rqcode::ast::codebase::Codebase;
 use rqcode::ast::item::{
     ConditionalGuard, ExportBinding, ExportDecl, ExportOrigin, FunctionAbi, FunctionCouplingFacts,
-    MemberKind,
     FunctionDecl, FunctionRole, ImportDecl, ImportKind, ImportOrigin, ImportTargetScope,
-    ParamAccess, ParamDecl, SubclassPolicy, TypeDecl, TypeKind, TypeRef, TypeShape, Visibility,
+    MemberKind, ParamAccess, ParamDecl, SubclassPolicy, TypeDecl, TypeKind, TypeRef, TypeShape,
+    Visibility,
 };
 use rqcode::ast::similarity::NormalizedTree;
 use rqcode::ast::{BarrelKind, FileAst, FileRole, ModulePath, SyntaxTree};

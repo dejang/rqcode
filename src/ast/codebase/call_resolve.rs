@@ -197,10 +197,7 @@ impl<'a> FuncIndex<'a> {
                             (Some(t), _) => resolve_method(t),
                             (None, Some(CallReceiver::Module(m))) => {
                                 let scope = ImportTargetScope::ExactModule;
-                                (
-                                    self.resolve_target(m, scope, &call.callee, &mut ctx),
-                                    None,
-                                )
+                                (self.resolve_target(m, scope, &call.callee, &mut ctx), None)
                             }
                             (None, Some(CallReceiver::Named(ns))) => (
                                 self.resolve_scoped_namespace(func, ns, &call.callee, &mut ctx),
@@ -208,10 +205,9 @@ impl<'a> FuncIndex<'a> {
                             ),
                             _ => (None, None),
                         },
-                        CallKind::SameModule => (
-                            self.resolve_same_module(func, &call.callee, &mut ctx),
-                            None,
-                        ),
+                        CallKind::SameModule => {
+                            (self.resolve_same_module(func, &call.callee, &mut ctx), None)
+                        }
                         CallKind::Free => (self.resolve_free(func, &call.callee, &mut ctx), None),
                     }
                 };

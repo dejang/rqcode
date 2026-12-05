@@ -171,7 +171,9 @@ impl<'a> TestUsageCollector<'a> {
             let ty = self.index.codebase().ty(type_id);
             if !is_init
                 && test_func.file_id != ty.file_id
-                && self.index.has_visible_property_accessor(type_id, field_name)
+                && self
+                    .index
+                    .has_visible_property_accessor(type_id, field_name)
             {
                 continue;
             }

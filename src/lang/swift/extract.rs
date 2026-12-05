@@ -140,11 +140,10 @@ impl<'a> SwiftExtractor<'a> {
             "class_declaration" => self.extract_class_like(node, decl_ctx),
             "protocol_declaration" => self.extract_protocol(node, decl_ctx),
             "function_declaration" => {
-                if let Some(func) = self.members().build_free_function(
-                    node,
-                    in_test_context,
-                    self.file_role,
-                ) {
+                if let Some(func) =
+                    self.members()
+                        .build_free_function(node, in_test_context, self.file_role)
+                {
                     self.out.functions.push(func.with_conditional_guard(guard));
                 }
             }

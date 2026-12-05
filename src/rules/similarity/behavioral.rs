@@ -468,7 +468,8 @@ impl<'a> BehavioralOverlapPass<'a> {
             return None;
         }
         let string_sigs = self.string_sigs_for(targets, test_lang);
-        let numeric_sig = NumericSig::from_sequence(&targets.numeric_sequence, &self.sut_thresholds);
+        let numeric_sig =
+            NumericSig::from_sequence(&targets.numeric_sequence, &self.sut_thresholds);
         Some(targets.to_behavioral_signature(numeric_sig, string_sigs))
     }
 

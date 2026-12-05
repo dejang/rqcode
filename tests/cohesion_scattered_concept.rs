@@ -364,37 +364,85 @@ fn scattered_concept_rejects_non_exempt_dtos() -> Result<(), Box<dyn Error>> {
         (
             "Condition 2: derived struct with private field",
             &[
-                ("src/lib.rs", "pub mod dto;\npub mod pricing;\npub mod shipping;\n"),
-                ("src/dto.rs", "#[derive(Serialize)]\npub struct PartialDto { pub cents: u64, secret: u64 }\n"),
-                ("src/pricing.rs", "use crate::dto::PartialDto;\npub fn subtotal(dto: &PartialDto) -> u64 { dto.cents + 1 }\n"),
-                ("src/shipping.rs", "use crate::dto::PartialDto;\npub fn fee(dto: &PartialDto) -> u64 { dto.cents / 10 }\n"),
+                (
+                    "src/lib.rs",
+                    "pub mod dto;\npub mod pricing;\npub mod shipping;\n",
+                ),
+                (
+                    "src/dto.rs",
+                    "#[derive(Serialize)]\npub struct PartialDto { pub cents: u64, secret: u64 }\n",
+                ),
+                (
+                    "src/pricing.rs",
+                    "use crate::dto::PartialDto;\npub fn subtotal(dto: &PartialDto) -> u64 { dto.cents + 1 }\n",
+                ),
+                (
+                    "src/shipping.rs",
+                    "use crate::dto::PartialDto;\npub fn fee(dto: &PartialDto) -> u64 { dto.cents / 10 }\n",
+                ),
             ],
         ),
         (
             "Condition 3: derived type with behavioral method",
             &[
-                ("src/lib.rs", "pub mod dto;\npub mod pricing;\npub mod shipping;\n"),
-                ("src/dto.rs", "#[derive(Serialize)]\npub struct BehavioralOrder { pub cents: u64 }\nimpl BehavioralOrder { pub fn doubled(&self) -> u64 { self.cents * 2 } }\n"),
-                ("src/pricing.rs", "use crate::dto::BehavioralOrder;\npub fn subtotal(dto: &BehavioralOrder) -> u64 { dto.cents + 1 }\n"),
-                ("src/shipping.rs", "use crate::dto::BehavioralOrder;\npub fn fee(dto: &BehavioralOrder) -> u64 { dto.cents / 10 }\n"),
+                (
+                    "src/lib.rs",
+                    "pub mod dto;\npub mod pricing;\npub mod shipping;\n",
+                ),
+                (
+                    "src/dto.rs",
+                    "#[derive(Serialize)]\npub struct BehavioralOrder { pub cents: u64 }\nimpl BehavioralOrder { pub fn doubled(&self) -> u64 { self.cents * 2 } }\n",
+                ),
+                (
+                    "src/pricing.rs",
+                    "use crate::dto::BehavioralOrder;\npub fn subtotal(dto: &BehavioralOrder) -> u64 { dto.cents + 1 }\n",
+                ),
+                (
+                    "src/shipping.rs",
+                    "use crate::dto::BehavioralOrder;\npub fn fee(dto: &BehavioralOrder) -> u64 { dto.cents / 10 }\n",
+                ),
             ],
         ),
         (
             "Condition 4a: takes &mut Dto without direct field write",
             &[
-                ("src/lib.rs", "pub mod dto;\npub mod pricing;\npub mod shipping;\n"),
-                ("src/dto.rs", "#[derive(Serialize)]\npub struct MutRefDto { pub cents: u64 }\n"),
-                ("src/pricing.rs", "use crate::dto::MutRefDto;\nfn touch(_: &mut MutRefDto) {}\npub fn refresh(dto: &mut MutRefDto) { touch(dto); }\n"),
-                ("src/shipping.rs", "use crate::dto::MutRefDto;\npub fn fee(dto: &MutRefDto) -> u64 { dto.cents / 10 }\n"),
+                (
+                    "src/lib.rs",
+                    "pub mod dto;\npub mod pricing;\npub mod shipping;\n",
+                ),
+                (
+                    "src/dto.rs",
+                    "#[derive(Serialize)]\npub struct MutRefDto { pub cents: u64 }\n",
+                ),
+                (
+                    "src/pricing.rs",
+                    "use crate::dto::MutRefDto;\nfn touch(_: &mut MutRefDto) {}\npub fn refresh(dto: &mut MutRefDto) { touch(dto); }\n",
+                ),
+                (
+                    "src/shipping.rs",
+                    "use crate::dto::MutRefDto;\npub fn fee(dto: &MutRefDto) -> u64 { dto.cents / 10 }\n",
+                ),
             ],
         ),
         (
             "Condition 4b: inferred-local mutation revokes DTO exemption",
             &[
-                ("src/lib.rs", "pub mod dto;\npub mod pricing;\npub mod shipping;\n"),
-                ("src/dto.rs", "#[derive(Serialize)]\npub struct LocalMutDto { pub cents: u64 }\npub fn load_dto() -> LocalMutDto { LocalMutDto { cents: 10 } }\n"),
-                ("src/pricing.rs", "use crate::dto::load_dto;\npub fn bump() -> u64 { let mut dto = load_dto(); dto.cents += 5; dto.cents }\n"),
-                ("src/shipping.rs", "use crate::dto::LocalMutDto;\npub fn fee(dto: &LocalMutDto) -> u64 { dto.cents / 10 }\n"),
+                (
+                    "src/lib.rs",
+                    "pub mod dto;\npub mod pricing;\npub mod shipping;\n",
+                ),
+                (
+                    "src/dto.rs",
+                    "#[derive(Serialize)]\npub struct LocalMutDto { pub cents: u64 }\npub fn load_dto() -> LocalMutDto { LocalMutDto { cents: 10 } }\n",
+                ),
+                (
+                    "src/pricing.rs",
+                    "use crate::dto::load_dto;\npub fn bump() -> u64 { let mut dto = load_dto(); dto.cents += 5; dto.cents }\n",
+                ),
+                (
+                    "src/shipping.rs",
+                    "use crate::dto::LocalMutDto;\npub fn fee(dto: &LocalMutDto) -> u64 { dto.cents / 10 }\n",
+                ),
             ],
         ),
     ];
@@ -498,4 +546,3 @@ test('checks test-only readonly field', () => {
     assert!(test_only[0].message().contains("testOnlyField"));
     Ok(())
 }
-

@@ -2,8 +2,7 @@ use rqcode::ast::codebase::Codebase;
 use rqcode::ast::item::{
     ConditionalGuard, ExportBinding, ExportOrigin, FieldDecl, FieldInit, FunctionAbi,
     FunctionCouplingFacts, FunctionDecl, FunctionRole, MemberKind, SubclassPolicy, TypeDecl,
-    TypeKind, TypeRef, TypeShape,
-    Visibility,
+    TypeKind, TypeRef, TypeShape, Visibility,
 };
 use rqcode::ast::similarity::NormalizedTree;
 use rqcode::ast::{BarrelKind, FileAst, FileRole, ModulePath, SyntaxTree};

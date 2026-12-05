@@ -218,11 +218,7 @@ pub struct ParamDecl {
 
 impl ParamDecl {
     #[must_use]
-    pub const fn positional(
-        name: String,
-        type_name: Option<TypeRef>,
-        access: ParamAccess,
-    ) -> Self {
+    pub const fn positional(name: String, type_name: Option<TypeRef>, access: ParamAccess) -> Self {
         Self {
             name,
             label: None,

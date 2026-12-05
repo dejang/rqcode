@@ -113,7 +113,8 @@ impl ArgMatcher<'_> {
             CallArg::Labeled(lbl) => param.label.as_deref() == Some(lbl.as_str()),
             CallArg::TrailingClosure => !self.require_callable_for_trailing || param.is_callable,
         };
-        if direct_match && (self.matches(p_idx + 1, a_idx + 1) || self.matches_variadic(p_idx, a_idx))
+        if direct_match
+            && (self.matches(p_idx + 1, a_idx + 1) || self.matches_variadic(p_idx, a_idx))
         {
             return true;
         }

@@ -79,17 +79,28 @@ impl<'a> MockingChecker<'a> {
                 external_prod_modules.insert(&codebase.file(func.file_id).module_path);
             }
         }
-        let imported_targets: Vec<HashMap<&str, &ModulePath>> = codebase.files().iter().map(|f| {
-            f.imports.iter().filter(|i| !i.in_test_module)
-                .filter_map(|i| i.resolved_module.as_ref().map(|m| (ImportDecl::local_name(i), m)))
-                .collect()
-        }).collect();
+        let imported_targets: Vec<HashMap<&str, &ModulePath>> = codebase
+            .files()
+            .iter()
+            .map(|f| {
+                f.imports
+                    .iter()
+                    .filter(|i| !i.in_test_module)
+                    .filter_map(|i| {
+                        i.resolved_module
+                            .as_ref()
+                            .map(|m| (ImportDecl::local_name(i), m))
+                    })
+                    .collect()
+            })
+            .collect();
         let mut changed = true;
         while changed {
             changed = false;
             for (file_idx, file) in codebase.files().iter().enumerate() {
                 let file_id = FileId(file_idx);
-                if file.is_test_file() || external_boundary_files.contains(&file_id)
+                if file.is_test_file()
+                    || external_boundary_files.contains(&file_id)
                     || !(file.is_barrel() || (file.types.is_empty() && file.functions.is_empty()))
                 {
                     continue;
@@ -115,9 +126,15 @@ impl<'a> MockingChecker<'a> {
         }
 
         Self {
-            index, cfg, external_boundary_files, external_prod_modules, prod_files_by_module,
-            files_with_internal_mocks: HashSet::new(), files_with_external_mocks: HashSet::new(),
-            funcs_with_sut_spy: HashSet::new(), diagnostics: Vec::new(),
+            index,
+            cfg,
+            external_boundary_files,
+            external_prod_modules,
+            prod_files_by_module,
+            files_with_internal_mocks: HashSet::new(),
+            files_with_external_mocks: HashSet::new(),
+            funcs_with_sut_spy: HashSet::new(),
+            diagnostics: Vec::new(),
         }
     }
 
@@ -354,7 +371,9 @@ impl<'a> MockingChecker<'a> {
         let codebase = self.index.codebase();
         let mut helpers_by_file_name: HashMap<(FileId, &'a str), Vec<FuncId>> = HashMap::new();
         for func in codebase.functions() {
-            if self.index.is_test_func(func) && !func.decl.role.is_test() && func.decl.is_free_function()
+            if self.index.is_test_func(func)
+                && !func.decl.role.is_test()
+                && func.decl.is_free_function()
             {
                 helpers_by_file_name
                     .entry((func.file_id, func.decl.name.as_str()))

@@ -56,9 +56,11 @@ pub(super) fn check_stateless_impl_methods(
                 (Some(owner_id), Some(ret_id)) => codebase.type_conforms_to(ret_id, owner_id),
                 _ => false,
             }
-            || func.decl.return_type.as_ref().is_some_and(|ret| {
-                func.decl.extension_constrained_types.contains(ret)
-            });
+            || func
+                .decl
+                .return_type
+                .as_ref()
+                .is_some_and(|ret| func.decl.extension_constrained_types.contains(ret));
         if returns_owner_or_subtype {
             continue;
         }
@@ -105,7 +107,10 @@ pub(super) fn check_barrel_modules(codebase: &Codebase, cfg: &CohesionConfig) ->
         {
             continue;
         }
-        let mut reexports = file.exports.iter().filter(|exp| ExportDecl::is_reexport(exp));
+        let mut reexports = file
+            .exports
+            .iter()
+            .filter(|exp| ExportDecl::is_reexport(exp));
         let Some(first) = reexports.next() else {
             continue;
         };

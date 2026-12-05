@@ -100,7 +100,11 @@ mod tests {
         SimilarityParams, TreeBuilder,
     };
 
-    fn pair_tsed(left: &NormalizedTree, right: &NormalizedTree, max_ted_work: usize) -> Option<f64> {
+    fn pair_tsed(
+        left: &NormalizedTree,
+        right: &NormalizedTree,
+        max_ted_work: usize,
+    ) -> Option<f64> {
         let params = SimilarityParams {
             eligibility: EligibilityConfig {
                 min_nodes: 1,

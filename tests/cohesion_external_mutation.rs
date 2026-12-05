@@ -452,4 +452,3 @@ impl Absorb for Account {
     assert_no_rule(&rust_diags, "split-impl");
     Ok(())
 }
-

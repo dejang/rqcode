@@ -215,7 +215,8 @@ impl Codebase {
             .filter(|f| {
                 !f.decl.role.is_test_code()
                     && !self.file(f.file_id).is_test_file()
-                    && f.decl.conditional_guard != crate::ast::item::ConditionalGuard::FeatureOrPlatform
+                    && f.decl.conditional_guard
+                        != crate::ast::item::ConditionalGuard::FeatureOrPlatform
                     && f.decl.extension_constrained_types.is_empty()
                     && f.module_path != ty.module_path
             })

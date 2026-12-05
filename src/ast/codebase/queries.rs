@@ -1,7 +1,5 @@
 use super::Codebase;
-use super::model::{
-    ExternalFuncUsage, FuncId, IndexedFunc, IndexedType, TypeId, TypeTestProfile,
-};
+use super::model::{ExternalFuncUsage, FuncId, IndexedFunc, IndexedType, TypeId, TypeTestProfile};
 use crate::ast::FileAst;
 use crate::ast::item::ParamAccess;
 use std::collections::{HashMap, HashSet};
@@ -176,15 +174,11 @@ pub(super) fn tests_for<'a>(
                     && !cb.ty(other).decl.in_test_module
                     && !cb.file(cb.ty(other).file_id).is_test_file()
             })
-            && !func
-                .resolved_call_receivers
-                .iter()
-                .flatten()
-                .any(|&other| {
-                    other != type_id
-                        && !cb.ty(other).decl.in_test_module
-                        && !cb.file(cb.ty(other).file_id).is_test_file()
-                });
+            && !func.resolved_call_receivers.iter().flatten().any(|&other| {
+                other != type_id
+                    && !cb.ty(other).decl.in_test_module
+                    && !cb.file(cb.ty(other).file_id).is_test_file()
+            });
         if !calls_type_helper && !calls_type_method && !only_prod_subject {
             continue;
         }
