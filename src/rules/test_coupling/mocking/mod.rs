@@ -1,14 +1,14 @@
+mod mock_only;
+
 use super::{TestCouplingIndex, TestCouplingRuleId};
 use crate::ast::ModulePath;
-use crate::ast::codebase::{
-    EffectiveVisibility, FileId, FuncId, IndexedFunc, IndexedType, ResolvedInterfaceImpl, TypeId,
-};
+use crate::ast::codebase::{FileId, FuncId, IndexedFunc, IndexedType, TypeId};
 use crate::ast::item::{
-    CallKind, CallReceiver, ExportOrigin, ImportDecl, ImportOrigin, ModuleMock, SpySite, TypeKind,
-    Visibility,
+    CallKind, CallReceiver, ExportOrigin, ImportDecl, ImportOrigin, ModuleMock, SpySite, Visibility,
 };
-use crate::config::{PublicApiScope, TestCouplingConfig};
+use crate::config::TestCouplingConfig;
 use crate::diagnostic::{Diagnostic, Span};
+use mock_only::MockOnlyAbstractionChecker;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 struct SpyReachability<'a> {
@@ -28,13 +28,6 @@ impl<T> Default for BfsScratch<T> {
             queue: VecDeque::new(),
         }
     }
-}
-
-#[derive(Default)]
-struct ProdImplScratch<'b> {
-    seen_targets: HashSet<TypeId>,
-    seen_unresolved: HashSet<&'b str>,
-    subclass_queue: VecDeque<TypeId>,
 }
 
 pub(super) struct MockingChecker<'a> {
@@ -151,7 +144,14 @@ impl<'a> MockingChecker<'a> {
             self.check_interaction_only_tests();
         }
         if self.cfg.abstractions.flag_mock_only_abstraction {
-            self.check_mock_only_abstractions();
+            self.diagnostics.extend(
+                MockOnlyAbstractionChecker::new(
+                    self.index,
+                    self.cfg,
+                    &self.external_boundary_files,
+                )
+                .check(),
+            );
         }
         self.diagnostics
     }
@@ -448,171 +448,5 @@ impl<'a> MockingChecker<'a> {
             }
         }
         false
-    }
-
-    fn check_mock_only_abstractions(&mut self) {
-        let codebase = self.index.codebase();
-        let surface = codebase.public_surface();
-        let check_public =
-            self.cfg.public_api_scope == PublicApiScope::All || codebase.is_binary_only_package();
-        let subclasses_by_base = self.build_prod_subclasses();
-
-        let mut prod_impls_by_iface: HashMap<TypeId, Vec<&ResolvedInterfaceImpl>> = HashMap::new();
-        let mut test_impls_by_iface: HashMap<TypeId, Vec<&ResolvedInterfaceImpl>> = HashMap::new();
-        for imp in codebase.interface_impls() {
-            let Some(iface_id) = imp.interface_id else {
-                continue;
-            };
-            let is_test = imp.in_test_module
-                || codebase.file(imp.file_id).is_test_file()
-                || imp
-                    .target_id
-                    .is_some_and(|tid| self.index.is_test_type(codebase.ty(tid)));
-            if is_test {
-                test_impls_by_iface.entry(iface_id).or_default().push(imp);
-            } else {
-                prod_impls_by_iface.entry(iface_id).or_default().push(imp);
-            }
-        }
-
-        let mut scratch = ProdImplScratch::default();
-        for ty in codebase.types() {
-            if ty.decl.kind != TypeKind::Interface || self.index.is_test_type(ty) {
-                continue;
-            }
-            let ty_eff = surface.effective_type_visibility(ty);
-            if !check_public && ty_eff == EffectiveVisibility::Public {
-                continue;
-            }
-            let (Some(prod_impls), Some(test_impls)) = (
-                prod_impls_by_iface.get(&ty.id),
-                test_impls_by_iface.get(&ty.id).filter(|v| !v.is_empty()),
-            ) else {
-                continue;
-            };
-            if self.is_sealed_interface(ty, ty_eff) {
-                continue;
-            }
-            let Some(sole_prod) =
-                self.find_sole_internal_prod_impl(prod_impls, &subclasses_by_base, &mut scratch)
-            else {
-                continue;
-            };
-            self.emit_mock_only_diag(ty, sole_prod, test_impls);
-        }
-    }
-
-    fn build_prod_subclasses(&self) -> HashMap<TypeId, Vec<TypeId>> {
-        let codebase = self.index.codebase();
-        let mut subclasses_by_base: HashMap<TypeId, Vec<TypeId>> = HashMap::new();
-        for ty in codebase.types() {
-            if self.index.is_test_type(ty) || ty.decl.kind != TypeKind::Class {
-                continue;
-            }
-            for &base_id in &ty.resolved_base_types {
-                let base_ty = codebase.ty(base_id);
-                if !self.index.is_test_type(base_ty) && base_ty.decl.kind == TypeKind::Class {
-                    subclasses_by_base.entry(base_id).or_default().push(ty.id);
-                }
-            }
-        }
-        subclasses_by_base
-    }
-
-    fn is_sealed_interface(&self, ty: &IndexedType, ty_eff: EffectiveVisibility) -> bool {
-        let codebase = self.index.codebase();
-        let surface = codebase.public_surface();
-        for &base_id in &ty.resolved_base_types {
-            if surface.effective_type_visibility(codebase.ty(base_id)) < ty_eff {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn find_sole_internal_prod_impl<'b>(
-        &self,
-        prod_impls: &[&'b ResolvedInterfaceImpl],
-        subclasses_by_base: &HashMap<TypeId, Vec<TypeId>>,
-        scratch: &mut ProdImplScratch<'b>,
-    ) -> Option<&'b ResolvedInterfaceImpl> {
-        scratch.seen_targets.clear();
-        scratch.seen_unresolved.clear();
-        scratch.subclass_queue.clear();
-        let mut prod_count = 0usize;
-        let mut sole_prod: Option<&'b ResolvedInterfaceImpl> = None;
-
-        for &imp in prod_impls {
-            if let Some(tid) = imp.target_id {
-                if scratch.seen_targets.insert(tid) {
-                    prod_count += 1;
-                    if sole_prod.is_none() {
-                        sole_prod = Some(imp);
-                    }
-                    scratch.subclass_queue.push_back(tid);
-                    while let Some(cur) = scratch.subclass_queue.pop_front() {
-                        if let Some(subs) = subclasses_by_base.get(&cur) {
-                            for &sub_id in subs {
-                                if scratch.seen_targets.insert(sub_id) {
-                                    prod_count += 1;
-                                    scratch.subclass_queue.push_back(sub_id);
-                                }
-                            }
-                        }
-                    }
-                }
-            } else if scratch
-                .seen_unresolved
-                .insert(imp.target_type_name.as_str())
-            {
-                prod_count += 1;
-                if sole_prod.is_none() {
-                    sole_prod = Some(imp);
-                }
-            }
-        }
-        let sole = (prod_count == 1).then_some(sole_prod).flatten()?;
-        let sole_tid = sole.target_id?;
-        let codebase = self.index.codebase();
-        if self.external_boundary_files.contains(&sole.file_id)
-            || self
-                .external_boundary_files
-                .contains(&codebase.ty(sole_tid).file_id)
-        {
-            return None;
-        }
-        Some(sole)
-    }
-
-    fn emit_mock_only_diag(
-        &mut self,
-        ty: &IndexedType,
-        sole_prod: &ResolvedInterfaceImpl,
-        test_impls: &[&ResolvedInterfaceImpl],
-    ) {
-        let mut diag = Diagnostic::new(
-            TestCouplingRuleId::MockOnlyAbstraction.as_str(),
-            self.cfg.severity,
-            ty.decl.span.clone(),
-            format!(
-                "interface `{}` has only 1 production implementation and {} test implementation(s), suggesting a mock-only abstraction",
-                ty.decl.name,
-                test_impls.len()
-            ),
-        )
-        .with_related(
-            sole_prod.span.clone(),
-            format!("sole production implementation of `{}`", ty.decl.name),
-        )
-        .with_suggestion(
-            "Remove single-implementation abstractions created solely for mocking, or reserve abstractions for external I/O boundaries.",
-        );
-        for test_imp in test_impls {
-            diag = diag.with_related(
-                test_imp.span.clone(),
-                format!("test implementation of `{}`", ty.decl.name),
-            );
-        }
-        self.diagnostics.push(diag);
     }
 }
