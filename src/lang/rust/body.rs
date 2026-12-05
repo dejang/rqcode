@@ -444,6 +444,7 @@ impl<'a, 'b> BodyWalker<'a, 'b> {
                     callee: func_node.text().into_owned(),
                     receiver: None,
                     arg_receivers,
+                    args: None,
                     is_assertion: false,
                     span,
                 });
@@ -463,6 +464,7 @@ impl<'a, 'b> BodyWalker<'a, 'b> {
                         callee,
                         receiver,
                         arg_receivers,
+                        args: None,
                         is_assertion: false,
                         span,
                     });
@@ -488,6 +490,7 @@ impl<'a, 'b> BodyWalker<'a, 'b> {
                 callee,
                 receiver: None,
                 arg_receivers,
+                args: None,
                 is_assertion: false,
                 span,
             });
@@ -508,6 +511,7 @@ impl<'a, 'b> BodyWalker<'a, 'b> {
             callee,
             receiver: syntax::rust_scoped_receiver(ty_path),
             arg_receivers,
+            args: None,
             is_assertion: false,
             span,
         });

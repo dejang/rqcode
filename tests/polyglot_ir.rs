@@ -1,8 +1,9 @@
 use rqcode::ast::codebase::Codebase;
 use rqcode::ast::item::{
     ConditionalGuard, ExportBinding, ExportDecl, ExportOrigin, FunctionAbi, FunctionCouplingFacts,
+    MemberKind,
     FunctionDecl, FunctionRole, ImportDecl, ImportKind, ImportOrigin, ImportTargetScope,
-    ParamAccess, ParamDecl, SubclassPolicy, TypeDecl, TypeKind, TypeRef, Visibility,
+    ParamAccess, ParamDecl, SubclassPolicy, TypeDecl, TypeKind, TypeRef, TypeShape, Visibility,
 };
 use rqcode::ast::similarity::NormalizedTree;
 use rqcode::ast::{BarrelKind, FileAst, FileRole, ModulePath, SyntaxTree};
@@ -23,6 +24,7 @@ fn make_type(name: &str, file: &str, is_default_export: bool) -> TypeDecl {
         export_binding: ExportBinding::from_is_default(is_default_export),
         has_implicit_field_readers: false,
         is_immutable_record: false,
+        shape: TypeShape::Standard,
         subclass_policy: SubclassPolicy::Closed,
         base_types: Vec::new(),
         fields: Vec::new(),
@@ -47,14 +49,17 @@ fn make_fn_with_param(
         explicit_visibility: false,
         export_binding: ExportBinding::Standard,
         is_lifecycle: false,
+        member_kind: MemberKind::Regular,
+        extension_constrained_types: Vec::new(),
+        test_container: None,
         abi: FunctionAbi::Native,
         role: FunctionRole::Production,
         conditional_guard: ConditionalGuard::None,
-        params: vec![ParamDecl {
-            name: "x".to_string(),
-            type_name: Some(TypeRef::Named(param_ty.to_string())),
-            access: ParamAccess::Owned,
-        }],
+        params: vec![ParamDecl::positional(
+            "x".to_string(),
+            Some(TypeRef::Named(param_ty.to_string())),
+            ParamAccess::Owned,
+        )],
         return_type: None,
         body_tree: NormalizedTree::default(),
         field_accesses: Vec::new(),

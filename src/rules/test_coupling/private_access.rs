@@ -57,7 +57,7 @@ impl<'a> TestUsageCollector<'a> {
     fn process_test_calls(&mut self, func: &'a IndexedFunc) {
         self.seen_call_targets.clear();
         for (call_idx, call) in func.decl.calls.iter().enumerate() {
-            let targets = self.index.resolve_prod_call(func, call_idx);
+            let targets = super::calls::ProdCallResolver::new(self.index).resolve(func, call_idx);
             let single_target = targets.len() == 1;
             for target_id in targets {
                 if !self.seen_call_targets.insert(target_id) {
@@ -146,7 +146,13 @@ impl<'a> TestUsageCollector<'a> {
                     .copied()
                     .flatten()?;
                 let action = if access.is_write { "mutates" } else { "reads" };
-                Some((type_id, access.field_name.as_str(), &access.span, action))
+                Some((
+                    type_id,
+                    access.field_name.as_str(),
+                    &access.span,
+                    action,
+                    false,
+                ))
             })
             .chain(test_func.resolved_field_inits.iter().map(|init| {
                 (
@@ -154,17 +160,24 @@ impl<'a> TestUsageCollector<'a> {
                     init.field_name.as_str(),
                     &init.span,
                     init_action.as_str(),
+                    true,
                 )
             }));
 
-        for (type_id, field_name, span, action) in field_events {
+        for (type_id, field_name, span, action, is_init) in field_events {
             let Some(field_span) = self.index.private_field_span(type_id, field_name) else {
                 continue;
             };
+            let ty = self.index.codebase().ty(type_id);
+            if !is_init
+                && test_func.file_id != ty.file_id
+                && self.index.has_visible_property_accessor(type_id, field_name)
+            {
+                continue;
+            }
             if !self.seen_private_fields.insert((type_id, field_name)) {
                 continue;
             }
-            let ty = self.index.codebase().ty(type_id);
             self.diagnostics.push(
                 Diagnostic::new(
                     TestCouplingRuleId::TestAccessesPrivateField.as_str(),

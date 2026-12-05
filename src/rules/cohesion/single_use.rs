@@ -135,7 +135,7 @@ impl<'a> SingleUseIndex<'a> {
                     ))
                     .or_default() += 1;
             }
-            for &callee_id in func.resolved_callees.iter().flatten() {
+            for callee_id in func.all_callee_ids() {
                 let stats = &mut self.call_stats[callee_id.0];
                 stats.total_calls += 1;
                 stats.last_caller = Some(func.id);

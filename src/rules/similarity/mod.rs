@@ -1,4 +1,5 @@
 mod behavioral;
+mod signatures;
 
 use crate::ast::LanguageId;
 use crate::ast::codebase::{Codebase, FuncId, IndexedFunc};
@@ -145,17 +146,26 @@ impl<'a> SimilarityPass<'a> {
             |left, right, pct, qualifier| {
                 let pair = ordered_pair(left.id, right.id);
                 if boundary_aware {
-                    let left_bounds = test_targets
-                        .get(&left.id)
+                    let left_targets = test_targets.get(&left.id);
+                    let right_targets = test_targets.get(&right.id);
+                    let left_bounds = left_targets
                         .map_or(left.decl.behavior.boundary_literals.as_slice(), |t| {
                             t.boundary_literals.as_slice()
                         });
-                    let right_bounds = test_targets
-                        .get(&right.id)
+                    let right_bounds = right_targets
                         .map_or(right.decl.behavior.boundary_literals.as_slice(), |t| {
                             t.boundary_literals.as_slice()
                         });
-                    if !boundaries_compatible(left_bounds, right_bounds) {
+                    let behavior_ok = match (left_targets, right_targets) {
+                        (Some(lt), Some(rt)) => lt.is_behaviorally_compatible_with(
+                            rt,
+                            codebase,
+                            self.cfg,
+                            codebase.file(left.file_id).language,
+                        ),
+                        _ => true,
+                    };
+                    if !boundaries_compatible(left_bounds, right_bounds) || !behavior_ok {
                         ast_pairs.mark_vetoed(pair);
                         return;
                     }

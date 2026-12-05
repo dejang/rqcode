@@ -6,7 +6,7 @@ use crate::lang::workspace_util::{SafeWorkspaceFs, canonical_rel_path, normalize
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum SwiftTargetKind {
     Library,
     Executable,
@@ -17,12 +17,23 @@ enum SwiftTargetKind {
 struct SwiftTarget {
     name: String,
     path: PathBuf,
-    is_test: bool,
+    kind: SwiftTargetKind,
     is_integration_test: bool,
-    is_executable: bool,
 }
 
 impl SwiftTarget {
+    const fn is_library(&self) -> bool {
+        matches!(self.kind, SwiftTargetKind::Library)
+    }
+
+    const fn is_test(&self) -> bool {
+        matches!(self.kind, SwiftTargetKind::Test)
+    }
+
+    const fn is_executable(&self) -> bool {
+        matches!(self.kind, SwiftTargetKind::Executable)
+    }
+
     fn apply_membership(
         &self,
         file: &mut FileAst,
@@ -34,14 +45,14 @@ impl SwiftTarget {
             return;
         };
 
-        let role = if self.is_test {
+        let role = if self.is_test() {
             if self.is_integration_test {
                 FileRole::IntegrationTest
             } else {
                 FileRole::UnitTest
             }
         } else if file.role == FileRole::BinaryEntrypoint
-            || (self.is_executable
+            || (self.is_executable()
                 && rel_in_target
                     .file_name()
                     .and_then(|n| n.to_str())
@@ -52,7 +63,7 @@ impl SwiftTarget {
             FileRole::Module
         };
 
-        let root_segment = if self.is_test && !self.is_integration_test {
+        let root_segment = if self.is_test() && !self.is_integration_test {
             conventions
                 .strip_test_target_suffix(&self.name)
                 .unwrap_or(&self.name)
@@ -71,7 +82,7 @@ impl SwiftTarget {
                 .rsplit_once('.')
                 .filter(|(_, ext)| extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)))
                 .map_or(last, |(stem, _)| stem);
-            let stem = if self.is_test {
+            let stem = if self.is_test() {
                 conventions.strip_test_stem(without_ext)
             } else {
                 without_ext
@@ -84,7 +95,7 @@ impl SwiftTarget {
         let mut handle = WorkspaceFileMut::new(file);
         handle.set_identity(role, ModulePath::new(segments));
         handle.set_implicit_scope_root(
-            (!self.is_test).then(|| ModulePath::new(vec![self.name.clone()])),
+            (!self.is_test()).then(|| ModulePath::new(vec![self.name.clone()])),
         );
     }
 }
@@ -93,6 +104,7 @@ struct SwiftManifestParser<'a> {
     conventions: &'a SwiftConventions,
     target_kinds: HashMap<&'a str, SwiftTargetKind>,
     targets: Vec<SwiftTarget>,
+    library_product_targets: HashSet<String>,
     has_error: bool,
 }
 
@@ -115,6 +127,7 @@ impl<'a> SwiftManifestParser<'a> {
             conventions,
             target_kinds,
             targets: Vec::new(),
+            library_product_targets: HashSet::new(),
             has_error: false,
         }
     }
@@ -132,7 +145,7 @@ impl<'a> SwiftManifestParser<'a> {
                 .as_deref()
                 == Some("Package")
         {
-            self.collect_targets_arg(node);
+            self.collect_package_args(node);
         }
         for child in node.children() {
             self.visit(&child);
@@ -142,14 +155,44 @@ impl<'a> SwiftManifestParser<'a> {
         }
     }
 
-    fn collect_targets_arg(&mut self, call: &SwiftNode<'_>) {
+    fn collect_package_args(&mut self, call: &SwiftNode<'_>) {
         for (label, value) in extract_call_arguments(call) {
-            if label.as_deref() == Some("targets") {
-                for child in value.children() {
-                    if child.kind().as_ref() == "call_expression"
-                        && let Some(target) = self.parse_target_call(&child)
-                    {
-                        self.targets.push(target);
+            match label.as_deref() {
+                Some("targets") => {
+                    for child in value.children() {
+                        if child.kind().as_ref() == "call_expression"
+                            && let Some(target) = self.parse_target_call(&child)
+                        {
+                            self.targets.push(target);
+                        }
+                    }
+                }
+                Some("products") => self.collect_library_products(&value),
+                _ => {}
+            }
+        }
+    }
+
+    fn collect_library_products(&mut self, products_array: &SwiftNode<'_>) {
+        for child in products_array.children() {
+            if child.kind().as_ref() != "call_expression" {
+                continue;
+            }
+            let is_library = child
+                .children()
+                .find(SwiftNode::is_named)
+                .and_then(|c| trailing_identifier(&c))
+                .as_deref()
+                == Some("library");
+            if !is_library {
+                continue;
+            }
+            for (label, value) in extract_call_arguments(&child) {
+                if label.as_deref() == Some("targets") {
+                    for elem in value.children() {
+                        if let Some(target_name) = extract_string_literal(&elem) {
+                            self.library_product_targets.insert(target_name);
+                        }
                     }
                 }
             }
@@ -161,7 +204,6 @@ impl<'a> SwiftManifestParser<'a> {
         let kind_name = trailing_identifier(&callee)?;
         let kind = *self.target_kinds.get(kind_name.as_str())?;
         let is_test = matches!(kind, SwiftTargetKind::Test);
-        let is_executable = matches!(kind, SwiftTargetKind::Executable);
         let is_plugin = matches!(kind, SwiftTargetKind::Plugin);
 
         let mut name: Option<String> = None;
@@ -193,20 +235,21 @@ impl<'a> SwiftManifestParser<'a> {
         Some(SwiftTarget {
             name,
             path,
-            is_test,
+            kind,
             is_integration_test,
-            is_executable,
         })
     }
 
-    fn into_targets(self) -> Option<Vec<SwiftTarget>> {
-        (!self.has_error && !self.targets.is_empty()).then_some(self.targets)
+    fn into_manifest(self) -> Option<(Vec<SwiftTarget>, HashSet<String>)> {
+        (!self.has_error && !self.targets.is_empty())
+            .then_some((self.targets, self.library_product_targets))
     }
 }
 
 struct SwiftPackageWorkspace<'a> {
     targets_by_path: HashMap<PathBuf, SwiftTarget>,
     target_names: HashSet<String>,
+    library_product_targets: HashSet<String>,
     entrypoints: HashSet<&'a str>,
     conventions: &'a SwiftConventions,
 }
@@ -224,7 +267,7 @@ impl<'a> SwiftPackageWorkspace<'a> {
         );
         let mut parser = SwiftManifestParser::new(conventions);
         parser.visit(&tree.root());
-        let targets = parser.into_targets()?;
+        let (targets, library_product_targets) = parser.into_manifest()?;
 
         let mut targets_by_path = HashMap::with_capacity(targets.len());
         let mut target_names = HashSet::with_capacity(targets.len());
@@ -240,6 +283,7 @@ impl<'a> SwiftPackageWorkspace<'a> {
         Some(Self {
             targets_by_path,
             target_names,
+            library_product_targets,
             entrypoints,
             conventions,
         })
@@ -255,13 +299,11 @@ impl<'a> SwiftPackageWorkspace<'a> {
         }
     }
 
-    fn resolve_file(&self, file: &mut FileAst) {
+    fn resolve_file(&self, file: &mut FileAst) -> Option<&SwiftTarget> {
         let rel_path = canonical_rel_path(&file.relative_path);
         // Only rewrite files owned by a target in root `Package.swift`; leave nested
         // packages or unowned Swift files on their convention-derived resolution.
-        let Some(target) = self.find_owning_target(&rel_path) else {
-            return;
-        };
+        let target = self.find_owning_target(&rel_path)?;
         target.apply_membership(file, &rel_path, &self.entrypoints, self.conventions);
         let mut handle = WorkspaceFileMut::new(file);
         handle.visit_imports_mut(|imp| {
@@ -296,6 +338,41 @@ impl<'a> SwiftPackageWorkspace<'a> {
                 exp.origin = ExportOrigin::DirectExternal;
             }
         });
+        Some(target)
+    }
+
+    fn mark_library_roots(&self, files: &mut [FileAst], target_files: &HashMap<&str, Vec<usize>>) {
+        for (target_name, indices) in target_files {
+            let Some(target) = self
+                .targets_by_path
+                .values()
+                .find(|t| t.name == *target_name)
+            else {
+                continue;
+            };
+            let is_exported_lib = self.library_product_targets.contains(*target_name);
+            let has_bin_entry = indices
+                .iter()
+                .any(|&idx| files[idx].role == FileRole::BinaryEntrypoint);
+            if !target.is_library() || (!is_exported_lib && has_bin_entry) {
+                continue;
+            }
+            let root_idx = indices
+                .iter()
+                .copied()
+                .filter(|&idx| files[idx].role == FileRole::Module)
+                .min_by(|&a, &b| {
+                    let a_matches = files[a].module_path.segments() == [*target_name];
+                    let b_matches = files[b].module_path.segments() == [*target_name];
+                    b_matches
+                        .cmp(&a_matches)
+                        .then_with(|| files[a].relative_path.cmp(&files[b].relative_path))
+                });
+            if let Some(idx) = root_idx {
+                let mp = files[idx].module_path.clone();
+                WorkspaceFileMut::new(&mut files[idx]).set_identity(FileRole::LibraryRoot, mp);
+            }
+        }
     }
 }
 
@@ -315,11 +392,18 @@ pub(super) fn resolve_workspace(
         return;
     };
 
-    for file in files.iter_mut() {
-        if file.language == swift_id {
-            workspace.resolve_file(file);
+    let mut target_files: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (idx, file) in files.iter_mut().enumerate() {
+        if file.language == swift_id
+            && let Some(target) = workspace.resolve_file(file)
+        {
+            target_files
+                .entry(target.name.as_str())
+                .or_default()
+                .push(idx);
         }
     }
+    workspace.mark_library_roots(files, &target_files);
 }
 
 fn split_dotted_segments(raw: &str) -> Vec<String> {

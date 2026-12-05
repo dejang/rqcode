@@ -169,7 +169,9 @@ impl<'a> OvertestingIndex<'a> {
             let file_ext_imports = self.non_project_imports.get(&cur.file_id);
 
             debug_assert_eq!(cur.decl.calls.len(), cur.resolved_callees.len());
-            for (call, resolved) in cur.decl.calls.iter().zip(&cur.resolved_callees) {
+            for (idx, (call, resolved)) in
+                cur.decl.calls.iter().zip(&cur.resolved_callees).enumerate()
+            {
                 if let Some(callee_id) = *resolved {
                     let callee = self.codebase.func(callee_id);
                     if self.is_test_code(callee) {
@@ -180,6 +182,19 @@ impl<'a> OvertestingIndex<'a> {
                         }
                     } else {
                         prod_targets.insert(callee_id);
+                    }
+                } else if let Some(cands) = cur.ambiguous_callees.get(&idx) {
+                    for &callee_id in cands {
+                        let callee = self.codebase.func(callee_id);
+                        if self.is_test_code(callee) {
+                            if self.codebase.file(callee.file_id).language == cur_lang
+                                && visited_test.insert(callee_id)
+                            {
+                                queue.push_back(callee_id);
+                            }
+                        } else {
+                            prod_targets.insert(callee_id);
+                        }
                     }
                 } else if !call.is_assertion {
                     let Some(imports) = file_ext_imports else {

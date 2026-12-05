@@ -54,6 +54,7 @@ impl<'a, 'b, 'c> TsJsxWalker<'a, 'b, 'c> {
                                     callee: tag_name.clone(),
                                     receiver: None,
                                     arg_receivers: Vec::new(),
+                                    args: None,
                                     is_assertion: false,
                                     span,
                                 });
@@ -115,6 +116,7 @@ impl<'a, 'b, 'c> TsJsxWalker<'a, 'b, 'c> {
                 callee: prop_name.clone(),
                 receiver: Some(receiver),
                 arg_receivers: Vec::new(),
+                args: None,
                 is_assertion: false,
                 span,
             });

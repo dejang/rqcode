@@ -171,7 +171,8 @@ impl<'a> SurfaceChecker<'a> {
         let mut seen_targets: HashSet<FuncId> = HashSet::new();
 
         for (call_idx, call) in test_func.decl.calls.iter().enumerate() {
-            let targets = self.index.resolve_prod_call(test_func, call_idx);
+            let targets =
+                super::calls::ProdCallResolver::new(self.index).resolve(test_func, call_idx);
             if targets.len() != 1 {
                 continue;
             }

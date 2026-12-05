@@ -115,66 +115,82 @@ pub(super) fn extract_inheritance(
 }
 
 #[derive(Clone, Copy)]
-enum DebugBranchState {
+enum GuardBranchState {
     DebugOnly,
     NegatedDebug,
+    FeatureOrPlatform,
     Other,
 }
 
-/// Tracks Swift `#if DEBUG` / `#elseif` / `#else` / `#endif` compilation directives in $O(1)$.
+/// Tracks Swift `#if` / `#elseif` / `#else` / `#endif` compilation directives in $O(1)$.
 #[derive(Default)]
 pub(super) struct DebugGuardStack {
-    stack: Vec<DebugBranchState>,
+    stack: Vec<GuardBranchState>,
     active_debug: usize,
+    active_feature: usize,
 }
 
 impl DebugGuardStack {
+    fn dec_state(&mut self, state: GuardBranchState) {
+        match state {
+            GuardBranchState::DebugOnly => self.active_debug = self.active_debug.saturating_sub(1),
+            GuardBranchState::FeatureOrPlatform => {
+                self.active_feature = self.active_feature.saturating_sub(1);
+            }
+            GuardBranchState::NegatedDebug | GuardBranchState::Other => {}
+        }
+    }
+
+    fn inc_state(&mut self, state: GuardBranchState) {
+        match state {
+            GuardBranchState::DebugOnly => self.active_debug += 1,
+            GuardBranchState::FeatureOrPlatform => self.active_feature += 1,
+            GuardBranchState::NegatedDebug | GuardBranchState::Other => {}
+        }
+    }
+
     pub(super) fn update(&mut self, node: &SwiftNode<'_>) -> bool {
         let text = node.text();
         let trimmed = text.trim();
         if trimmed.starts_with("#if") {
             let cond = trimmed.trim_start_matches("#if").trim();
-            let state = classify_debug_condition(cond);
+            let state = classify_guard_condition(cond);
             self.stack.push(state);
-            if matches!(state, DebugBranchState::DebugOnly) {
-                self.active_debug += 1;
-            }
+            self.inc_state(state);
             return true;
         }
         if trimmed.starts_with("#elseif") {
             let cond = trimmed.trim_start_matches("#elseif").trim();
-            let state = classify_debug_condition(cond);
-            if let Some(top) = self.stack.last_mut() {
-                if matches!(*top, DebugBranchState::DebugOnly) {
-                    self.active_debug = self.active_debug.saturating_sub(1);
+            let state = classify_guard_condition(cond);
+            if let Some(prev) = self.stack.last().copied() {
+                self.dec_state(prev);
+                if let Some(top) = self.stack.last_mut() {
+                    *top = state;
                 }
-                *top = state;
-                if matches!(state, DebugBranchState::DebugOnly) {
-                    self.active_debug += 1;
-                }
+                self.inc_state(state);
             }
             return true;
         }
         if trimmed.starts_with("#else") {
-            if let Some(top) = self.stack.last_mut() {
-                let prev = *top;
-                if matches!(prev, DebugBranchState::DebugOnly) {
-                    self.active_debug = self.active_debug.saturating_sub(1);
+            if let Some(prev) = self.stack.last().copied() {
+                self.dec_state(prev);
+                let next = match prev {
+                    GuardBranchState::NegatedDebug => GuardBranchState::DebugOnly,
+                    GuardBranchState::FeatureOrPlatform => GuardBranchState::FeatureOrPlatform,
+                    GuardBranchState::DebugOnly | GuardBranchState::Other => {
+                        GuardBranchState::Other
+                    }
+                };
+                if let Some(top) = self.stack.last_mut() {
+                    *top = next;
                 }
-                if matches!(prev, DebugBranchState::NegatedDebug) {
-                    *top = DebugBranchState::DebugOnly;
-                    self.active_debug += 1;
-                } else {
-                    *top = DebugBranchState::Other;
-                }
+                self.inc_state(next);
             }
             return true;
         }
         if trimmed.starts_with("#endif") {
-            if let Some(prev) = self.stack.pop()
-                && matches!(prev, DebugBranchState::DebugOnly)
-            {
-                self.active_debug = self.active_debug.saturating_sub(1);
+            if let Some(prev) = self.stack.pop() {
+                self.dec_state(prev);
             }
             return true;
         }
@@ -184,30 +200,43 @@ impl DebugGuardStack {
     pub(super) const fn current(&self, inherited: ConditionalGuard) -> ConditionalGuard {
         if matches!(inherited, ConditionalGuard::DebugOnly) || self.active_debug > 0 {
             ConditionalGuard::DebugOnly
+        } else if matches!(inherited, ConditionalGuard::FeatureOrPlatform)
+            || self.active_feature > 0
+        {
+            ConditionalGuard::FeatureOrPlatform
         } else {
             ConditionalGuard::None
         }
     }
 }
 
-fn classify_debug_condition(cond: &str) -> DebugBranchState {
-    if cond.contains("||") {
-        return DebugBranchState::Other;
-    }
-    let trimmed = cond.trim().trim_matches(|c| c == '(' || c == ')').trim();
-    if let Some(rest) = trimmed.strip_prefix('!') {
-        let inner = rest.trim().trim_matches(|c| c == '(' || c == ')').trim();
-        if inner == "DEBUG" {
-            return DebugBranchState::NegatedDebug;
+fn classify_guard_condition(cond: &str) -> GuardBranchState {
+    if !cond.contains("||") {
+        let trimmed = cond.trim().trim_matches(|c| c == '(' || c == ')').trim();
+        if let Some(rest) = trimmed.strip_prefix('!') {
+            let inner = rest.trim().trim_matches(|c| c == '(' || c == ')').trim();
+            if inner == "DEBUG" {
+                return GuardBranchState::NegatedDebug;
+            }
+        }
+        for term in cond.split("&&") {
+            let t = term.trim().trim_matches(|c| c == '(' || c == ')').trim();
+            if t == "DEBUG" {
+                return GuardBranchState::DebugOnly;
+            }
         }
     }
-    for term in cond.split("&&") {
-        let t = term.trim().trim_matches(|c| c == '(' || c == ')').trim();
-        if t == "DEBUG" {
-            return DebugBranchState::DebugOnly;
-        }
+    if cond.contains("canImport(")
+        || cond.contains("os(")
+        || cond.contains("arch(")
+        || cond.contains("compiler(")
+        || cond.contains("swift(")
+        || cond.contains("targetEnvironment(")
+    {
+        GuardBranchState::FeatureOrPlatform
+    } else {
+        GuardBranchState::Other
     }
-    DebugBranchState::Other
 }
 
 pub(super) fn inspect_body_call(

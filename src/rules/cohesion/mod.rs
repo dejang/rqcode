@@ -405,14 +405,27 @@ impl<'a> CohesionChecker<'a> {
             "method"
         };
         let display_name = func.display_name();
+        let fields_list = mutated_fields.join(", ");
+        let suggestion = if func.decl.is_free_function() {
+            format!(
+                "Move `{display_name}` onto `{}` in `{}` and make the mutated field(s) private.",
+                ty.decl.name,
+                ty.decl.span.file().display()
+            )
+        } else {
+            format!(
+                "Add an encapsulating method on `{}` in `{}` to update [{fields_list}] and call it from `{display_name}`, making the mutated field(s) private.",
+                ty.decl.name,
+                ty.decl.span.file().display()
+            )
+        };
         Diagnostic::new(
             CohesionRuleId::ExternalFieldMutation.as_str(),
             self.cfg.severity,
             func.decl.span.clone(),
             format!(
-                "{kind_label} `{display_name}` in `{}` directly mutates field(s) [{}] of `{}` (defined in `{}`)",
+                "{kind_label} `{display_name}` in `{}` directly mutates field(s) [{fields_list}] of `{}` (defined in `{}`)",
                 func.module_path,
-                mutated_fields.join(", "),
                 ty.decl.name,
                 ty.module_path
             ),
@@ -421,11 +434,7 @@ impl<'a> CohesionChecker<'a> {
             ty.decl.span.clone(),
             format!("`{}` defined here", ty.decl.name),
         )
-        .with_suggestion(format!(
-            "Move `{display_name}` onto `{}` in `{}` and make the mutated field(s) private.",
-            ty.decl.name,
-            ty.decl.span.file().display()
-        ))
+        .with_suggestion(suggestion)
     }
 
     fn build_scattered_concept(

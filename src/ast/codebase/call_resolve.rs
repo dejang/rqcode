@@ -1,89 +1,19 @@
+use super::call_layer::{CallLayer, FuncMeta, LookupCtx, VisitKey};
 use super::model::{FileId, FuncId, IndexedFunc, IndexedType, TypeId};
 use crate::ast::item::{
-    CallKind, CallReceiver, ExportDecl, ExportOrigin, ImportDecl, ImportKind, ImportOrigin,
-    ImportTargetScope, ModuleDecl, Visibility,
+    CallArg, CallKind, CallReceiver, ExportDecl, ExportOrigin, ImportDecl, ImportKind,
+    ImportOrigin, ImportTargetScope, ModuleDecl, Visibility, filter_overload_candidates,
 };
 use crate::ast::{FileAst, LanguageId, ModulePath};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
-#[derive(Clone, PartialEq, Eq, Hash)]
-enum VisitKey {
-    Named(ModulePath, String),
-    Subtree(ModulePath, String),
-    Default(ModulePath),
-}
-
-struct LookupCtx<'s> {
-    lang: LanguageId,
-    allow_test: bool,
-    caller_mod: &'s ModulePath,
-    seen: &'s mut HashSet<VisitKey>,
-}
-
-impl LookupCtx<'_> {
-    fn branch(&self, f: impl FnOnce(&mut LookupCtx<'_>) -> Option<FuncId>) -> Option<FuncId> {
-        let mut seen = self.seen.clone();
-        f(&mut LookupCtx {
-            seen: &mut seen,
-            ..*self
-        })
-    }
-
-    fn resolve_unique(
-        &mut self,
-        imps: &[&ImportDecl],
-        mut f: impl FnMut(&ImportDecl, &mut LookupCtx<'_>) -> Option<FuncId>,
-    ) -> Option<FuncId> {
-        let (&first_imp, rest) = imps.split_first()?;
-        if rest.is_empty() {
-            return f(first_imp, self);
-        }
-        let first = self.branch(|b| f(first_imp, b))?;
-        rest.iter()
-            .all(|&imp| self.branch(|b| f(imp, b)) == Some(first))
-            .then_some(first)
-    }
-}
-
-struct FuncMeta {
-    lang: LanguageId,
-    module_path: ModulePath,
-    visibility: Visibility,
-    is_test: bool,
-}
-
-#[derive(Default)]
-struct Layer<'a> {
-    known_modules: HashSet<(LanguageId, ModulePath)>,
-    free_file: HashMap<(FileId, ModulePath, String), FuncId>,
-    free_mod: HashMap<(LanguageId, ModulePath, String), FuncId>,
-    free_name: HashMap<(LanguageId, String), Vec<FuncId>>,
-    default_by_mod: HashMap<(LanguageId, ModulePath), FuncId>,
-    method_by_owner: HashMap<TypeId, HashMap<String, FuncId>>,
-    named_imports: HashMap<(FileId, &'a str), Vec<&'a ImportDecl>>,
-    imports_by_mod: HashMap<(LanguageId, ModulePath, &'a str), Vec<&'a ImportDecl>>,
-    wildcard_imports: HashMap<FileId, Vec<&'a ImportDecl>>,
-    exports_by_mod: BTreeMap<(LanguageId, ModulePath), Vec<&'a ExportDecl>>,
-}
-
-impl Layer<'_> {
-    /// `Ok(Some(fid))` = unique match, `Ok(None)` = no match, `Err(())` = ambiguous.
-    fn find_unique(
-        &self,
-        lang: LanguageId,
-        sym: &str,
-        mut pred: impl FnMut(FuncId) -> bool,
-    ) -> Result<Option<FuncId>, ()> {
-        let mut hit = None;
-        if let Some(cands) = self.free_name.get(&(lang, sym.to_string())) {
-            for &fid in cands {
-                if pred(fid) && hit.replace(fid).is_some() {
-                    return Err(());
-                }
-            }
-        }
-        Ok(hit)
-    }
+pub(super) struct CallTargetQuery<'a> {
+    pub(super) caller: &'a IndexedFunc,
+    pub(super) owner_tid: Option<TypeId>,
+    pub(super) receiver: Option<&'a CallReceiver>,
+    pub(super) target_name: &'a str,
+    pub(super) call_kind: Option<CallKind>,
+    pub(super) call_args: Option<&'a [CallArg]>,
 }
 
 pub(super) struct FuncIndex<'a> {
@@ -91,8 +21,8 @@ pub(super) struct FuncIndex<'a> {
     types: &'a [IndexedType],
     funcs: Vec<FuncMeta>,
     mod_decls: HashMap<(FileId, &'a str), &'a ModuleDecl>,
-    prod: Layer<'a>,
-    test: Layer<'a>,
+    prod: CallLayer<'a>,
+    test: CallLayer<'a>,
 }
 
 impl<'a> FuncIndex<'a> {
@@ -106,80 +36,47 @@ impl<'a> FuncIndex<'a> {
             types,
             funcs: Vec::with_capacity(functions.len()),
             mod_decls: HashMap::new(),
-            prod: Layer::default(),
-            test: Layer::default(),
+            prod: CallLayer::default(),
+            test: CallLayer::default(),
         };
         for (i, func) in functions.iter().enumerate() {
             assert_eq!(func.id.0, i, "indexed function id must match its position");
             let file = &files[func.file_id.0];
-            let (lang, mp) = (file.language, func.module_path.clone());
-            let is_test = func.decl.role.is_test_code() || file.is_test_file();
-            idx.funcs.push(FuncMeta {
-                lang,
-                module_path: mp.clone(),
-                visibility: func.decl.visibility,
-                is_test,
-            });
-            let l = if is_test {
+            let meta = FuncMeta::from_indexed(func, file);
+            let is_test = meta.is_test();
+            let lang = meta.lang();
+            idx.funcs.push(meta);
+            let layer = if is_test {
                 &mut idx.test
             } else {
                 &mut idx.prod
             };
-            l.known_modules.insert((lang, mp.clone()));
-            let (fid, n, id) = (func.file_id, &func.decl.name, func.id);
-            if func.decl.is_free_function() {
-                l.free_file.insert((fid, mp.clone(), n.clone()), id);
-                l.free_mod.insert((lang, mp.clone(), n.clone()), id);
-                l.free_name.entry((lang, n.clone())).or_default().push(id);
-                if func.decl.export_binding.is_default() {
-                    l.default_by_mod.insert((lang, mp), id);
-                }
-            } else if let Some(owner) = func.resolved_owner {
-                l.method_by_owner
-                    .entry(owner)
-                    .or_default()
-                    .insert(n.clone(), id);
-            }
+            layer.record_function(func, lang);
         }
         for (file_idx, file) in files.iter().enumerate() {
             let (fid, is_test) = (FileId(file_idx), file.is_test_file());
             for decl in &file.module_decls {
                 idx.mod_decls.insert((fid, decl.name.as_str()), decl);
             }
-            let mkey = (file.language, file.module_path.clone());
             let fl = if is_test {
                 &mut idx.test
             } else {
                 &mut idx.prod
             };
-            fl.known_modules.insert(mkey.clone());
-            if !file.exports.is_empty() {
-                let dst = fl.exports_by_mod.entry(mkey).or_default();
-                for exp in &file.exports {
-                    if !exp.origin.is_external_or_unresolved() {
-                        dst.push(exp);
-                    }
-                }
-            }
+            fl.record_file(file);
             for imp in &file.imports {
-                let is_t = imp.in_test_module || is_test;
-                let l = if is_t { &mut idx.test } else { &mut idx.prod };
-                if imp.kind == ImportKind::Wildcard {
-                    l.wildcard_imports.entry(fid).or_default().push(imp);
+                let layer = if imp.in_test_module || is_test {
+                    &mut idx.test
                 } else {
-                    let name = imp.local_name();
-                    l.named_imports.entry((fid, name)).or_default().push(imp);
-                    if !imp.in_test_module {
-                        let ikey = (file.language, file.module_path.clone(), name);
-                        l.imports_by_mod.entry(ikey).or_default().push(imp);
-                    }
-                }
+                    &mut idx.prod
+                };
+                layer.record_import(fid, file, imp);
             }
         }
         idx
     }
 
-    fn layers(&self, allow_test: bool, test_first: bool) -> impl Iterator<Item = &Layer<'a>> {
+    fn layers(&self, allow_test: bool, test_first: bool) -> impl Iterator<Item = &CallLayer<'a>> {
         let pair = match (allow_test, test_first) {
             (true, true) => [Some(&self.test), Some(&self.prod)],
             (true, false) => [Some(&self.prod), Some(&self.test)],
@@ -194,10 +91,9 @@ impl<'a> FuncIndex<'a> {
         name: &str,
         ctx: &mut LookupCtx<'_>,
     ) -> Option<FuncId> {
-        let key = (ctx.lang, m.clone(), name);
         let imps = self
-            .layers(ctx.allow_test, false)
-            .find_map(|l| l.imports_by_mod.get(&key).map(Vec::as_slice))?;
+            .layers(ctx.allow_test(), false)
+            .find_map(|l| l.mod_imports_for(ctx.lang(), m, name))?;
         self.resolve_named_imports(imps, ctx)
     }
 
@@ -206,14 +102,8 @@ impl<'a> FuncIndex<'a> {
         caller: &'s IndexedFunc,
         seen: &'s mut HashSet<VisitKey>,
     ) -> LookupCtx<'s> {
-        seen.clear();
         let meta = &self.funcs[caller.id.0];
-        LookupCtx {
-            lang: meta.lang,
-            allow_test: meta.is_test,
-            caller_mod: &caller.module_path,
-            seen,
-        }
+        LookupCtx::new(meta.lang(), meta.is_test(), &caller.module_path, seen)
     }
 
     fn resolve_same_module(
@@ -223,72 +113,112 @@ impl<'a> FuncIndex<'a> {
         ctx: &mut LookupCtx<'_>,
     ) -> Option<FuncId> {
         let key = (caller.file_id, caller.module_path.clone(), name.to_string());
-        self.layers(ctx.allow_test, true)
-            .find_map(|l| l.free_file.get(&key).copied())
+        self.layers(ctx.allow_test(), true)
+            .find_map(|l| l.free_in_file(&key))
             .or_else(|| {
-                let imps = self.prod.named_imports.get(&(caller.file_id, name))?;
+                let imps = self.prod.named_imports_for(caller.file_id, name)?;
                 self.resolve_named_imports(imps, ctx)
             })
             .or_else(|| self.resolve_in_module(&caller.module_path, name, ctx))
     }
 
-    pub(super) fn resolve_call_target(
+    pub(super) fn resolve_call_return_type(
         &self,
-        caller: &IndexedFunc,
-        owner_tid: Option<TypeId>,
-        receiver: Option<&CallReceiver>,
-        target_name: &str,
-        call_kind: Option<CallKind>,
-    ) -> Option<FuncId> {
+        query: &CallTargetQuery<'_>,
+        ret_types: &[Option<TypeId>],
+    ) -> Option<TypeId> {
         let mut seen = HashSet::new();
-        let mut ctx = self.make_ctx(caller, &mut seen);
-        if let Some(tid) = owner_tid {
-            return self.resolve_method(tid, target_name, &ctx);
-        }
-        match receiver {
-            None if call_kind == Some(CallKind::SameModule) => {
-                self.resolve_same_module(caller, target_name, &mut ctx)
-            }
-            None if matches!(call_kind, None | Some(CallKind::Free)) => {
-                self.resolve_free(caller, target_name, &mut ctx)
-            }
-            Some(CallReceiver::Module(m)) => {
-                self.resolve_target(m, ImportTargetScope::ExactModule, target_name, &mut ctx)
-            }
-            Some(CallReceiver::Named(ns)) if call_kind == Some(CallKind::Scoped) => {
-                self.resolve_scoped_namespace(caller, ns, target_name, &mut ctx)
-            }
-            _ => None,
-        }
+        let mut ctx = self.make_ctx(query.caller, &mut seen);
+        let candidates: Vec<FuncId> = if let Some(tid) = query.owner_tid {
+            self.resolve_method_candidates(
+                tid,
+                query.target_name,
+                query.call_args,
+                query.caller,
+                &ctx,
+            )
+        } else {
+            let single = match query.receiver {
+                None if query.call_kind == Some(CallKind::SameModule) => {
+                    self.resolve_same_module(query.caller, query.target_name, &mut ctx)
+                }
+                None if matches!(query.call_kind, None | Some(CallKind::Free)) => {
+                    self.resolve_free(query.caller, query.target_name, &mut ctx)
+                }
+                Some(CallReceiver::Module(m)) => self.resolve_target(
+                    m,
+                    ImportTargetScope::ExactModule,
+                    query.target_name,
+                    &mut ctx,
+                ),
+                Some(CallReceiver::Named(ns)) if query.call_kind == Some(CallKind::Scoped) => {
+                    self.resolve_scoped_namespace(query.caller, ns, query.target_name, &mut ctx)
+                }
+                _ => None,
+            };
+            single.into_iter().collect()
+        };
+        let first = ret_types.get(candidates.first()?.0).copied().flatten()?;
+        candidates
+            .iter()
+            .all(|fid| ret_types.get(fid.0).copied().flatten() == Some(first))
+            .then_some(first)
     }
 
     pub(super) fn resolve_all_callees(&self, functions: &mut [IndexedFunc]) {
         let mut seen = HashSet::new();
         for func in functions.iter_mut() {
             func.resolved_callees.clear();
+            func.ambiguous_callees.clear();
             func.resolved_callees.reserve(func.decl.calls.len());
             for call_idx in 0..func.decl.calls.len() {
-                let call = &func.decl.calls[call_idx];
                 let mut ctx = self.make_ctx(func, &mut seen);
                 let rtid = func.resolved_call_receivers.get(call_idx).and_then(|&t| t);
-                func.resolved_callees.push(match call.kind {
-                    CallKind::Method => {
-                        rtid.and_then(|t| self.resolve_method(t, &call.callee, &ctx))
+                let (resolved, ambiguous) = {
+                    let call = &func.decl.calls[call_idx];
+                    let call_args = call.args.as_deref();
+                    let resolve_method = |owner_tid: TypeId| {
+                        let cands = self.resolve_method_candidates(
+                            owner_tid,
+                            &call.callee,
+                            call_args,
+                            func,
+                            &ctx,
+                        );
+                        match cands.len() {
+                            0 => (None, None),
+                            1 => (Some(cands[0]), None),
+                            _ => (None, Some(cands)),
+                        }
+                    };
+                    match call.kind {
+                        CallKind::Method => rtid.map_or((None, None), resolve_method),
+                        CallKind::Scoped => match (rtid, call.receiver.as_ref()) {
+                            (Some(t), _) => resolve_method(t),
+                            (None, Some(CallReceiver::Module(m))) => {
+                                let scope = ImportTargetScope::ExactModule;
+                                (
+                                    self.resolve_target(m, scope, &call.callee, &mut ctx),
+                                    None,
+                                )
+                            }
+                            (None, Some(CallReceiver::Named(ns))) => (
+                                self.resolve_scoped_namespace(func, ns, &call.callee, &mut ctx),
+                                None,
+                            ),
+                            _ => (None, None),
+                        },
+                        CallKind::SameModule => (
+                            self.resolve_same_module(func, &call.callee, &mut ctx),
+                            None,
+                        ),
+                        CallKind::Free => (self.resolve_free(func, &call.callee, &mut ctx), None),
                     }
-                    CallKind::Scoped => match (rtid, call.receiver.as_ref()) {
-                        (Some(t), _) => self.resolve_method(t, &call.callee, &ctx),
-                        (None, Some(CallReceiver::Module(m))) => {
-                            let scope = ImportTargetScope::ExactModule;
-                            self.resolve_target(m, scope, &call.callee, &mut ctx)
-                        }
-                        (None, Some(CallReceiver::Named(ns))) => {
-                            self.resolve_scoped_namespace(func, ns, &call.callee, &mut ctx)
-                        }
-                        _ => None,
-                    },
-                    CallKind::SameModule => self.resolve_same_module(func, &call.callee, &mut ctx),
-                    CallKind::Free => self.resolve_free(func, &call.callee, &mut ctx),
-                });
+                };
+                if let Some(cands) = ambiguous {
+                    func.ambiguous_callees.insert(call_idx, cands);
+                }
+                func.resolved_callees.push(resolved);
             }
         }
     }
@@ -299,9 +229,7 @@ impl<'a> FuncIndex<'a> {
         allow_test: bool,
     ) -> impl Iterator<Item = &'a ImportDecl> + use<'a, 'b> {
         self.layers(allow_test, true)
-            .filter_map(move |l| l.wildcard_imports.get(&fid))
-            .flatten()
-            .copied()
+            .flat_map(move |l| l.wildcard_imports_for(fid).iter().copied())
             .filter(|imp| imp.origin == ImportOrigin::Project)
     }
 
@@ -311,27 +239,50 @@ impl<'a> FuncIndex<'a> {
         allow_test: bool,
     ) -> impl Iterator<Item = &'a ExportDecl> + use<'a, 'b> {
         self.layers(allow_test, false)
-            .filter_map(move |l| l.exports_by_mod.get(&key))
-            .flatten()
-            .copied()
+            .flat_map(move |l| l.exports_for(&key).iter().copied())
     }
 
-    fn resolve_method(&self, owner: TypeId, name: &str, ctx: &LookupCtx<'_>) -> Option<FuncId> {
+    fn resolve_method_candidates(
+        &self,
+        owner: TypeId,
+        name: &str,
+        call_args: Option<&[CallArg]>,
+        caller: &IndexedFunc,
+        ctx: &LookupCtx<'_>,
+    ) -> Vec<FuncId> {
         let (mut visited, mut stack) = (HashSet::new(), vec![owner]);
+        let mut raw = Vec::new();
         while let Some(tid) = stack.pop() {
             let ty = &self.types[tid.0];
-            if !visited.insert(tid) || self.files[ty.file_id.0].language != ctx.lang {
+            if !visited.insert(tid) || self.files[ty.file_id.0].language != ctx.lang() {
                 continue;
             }
-            if let Some(hit) = self.layers(ctx.allow_test, false).find_map(|l| {
-                let &id = l.method_by_owner.get(&tid)?.get(name)?;
-                (self.funcs[id.0].lang == ctx.lang).then_some(id)
-            }) {
-                return Some(hit);
+            raw.clear();
+            for l in self.layers(ctx.allow_test(), false) {
+                for &id in l.methods_on(tid, name) {
+                    if self.funcs[id.0].lang() == ctx.lang() {
+                        raw.push(id);
+                    }
+                }
+            }
+            let matched = filter_overload_candidates(
+                &raw,
+                call_args,
+                |id| self.funcs[id.0].params(),
+                |id| {
+                    let meta = &self.funcs[id.0];
+                    meta.visibility() != Visibility::Private
+                        || meta.file_id() == caller.file_id
+                        || caller.module_path.is_same_or_child_of(meta.module_path())
+                },
+                Some(caller.id),
+            );
+            if !matched.is_empty() {
+                return matched;
             }
             stack.extend(ty.resolved_base_types.iter().rev().copied());
         }
-        None
+        Vec::new()
     }
 
     fn resolve_target(
@@ -372,17 +323,17 @@ impl<'a> FuncIndex<'a> {
         sym: &str,
         ctx: &mut LookupCtx<'_>,
     ) -> Option<FuncId> {
-        if !ctx.seen.insert(VisitKey::Named(m.clone(), sym.to_string())) {
+        if !ctx.mark_visited(VisitKey::Named(m.clone(), sym.to_string())) {
             return None;
         }
-        let fkey = (ctx.lang, m.clone(), sym.to_string());
-        if let Some(&fid) = self
-            .layers(ctx.allow_test, false)
-            .find_map(|l| l.free_mod.get(&fkey))
+        let fkey = (ctx.lang(), m.clone(), sym.to_string());
+        if let Some(fid) = self
+            .layers(ctx.allow_test(), false)
+            .find_map(|l| l.free_in_mod(&fkey))
         {
             return Some(fid);
         }
-        self.module_exports((ctx.lang, m.clone()), ctx.allow_test)
+        self.module_exports((ctx.lang(), m.clone()), ctx.allow_test())
             .find_map(|exp| {
                 if exp.is_wildcard && exp.exported_name.is_empty() {
                     self.resolve_target(exp.source_module.as_ref()?, exp.target_scope, sym, ctx)
@@ -404,23 +355,23 @@ impl<'a> FuncIndex<'a> {
                 }
             })
             .or_else(|| {
-                (ctx.caller_mod != m && ctx.caller_mod.is_same_or_child_of(m))
+                (ctx.caller_mod() != m && ctx.caller_mod().is_same_or_child_of(m))
                     .then(|| self.resolve_mod_import(m, sym, ctx))?
             })
     }
 
     fn resolve_default_in_module(&self, m: &ModulePath, ctx: &mut LookupCtx<'_>) -> Option<FuncId> {
-        if !ctx.seen.insert(VisitKey::Default(m.clone())) {
+        if !ctx.mark_visited(VisitKey::Default(m.clone())) {
             return None;
         }
-        let key = (ctx.lang, m.clone());
-        if let Some(&fid) = self
-            .layers(ctx.allow_test, false)
-            .find_map(|l| l.default_by_mod.get(&key))
+        let key = (ctx.lang(), m.clone());
+        if let Some(fid) = self
+            .layers(ctx.allow_test(), false)
+            .find_map(|l| l.default_in_mod(&key))
         {
             return Some(fid);
         }
-        self.module_exports(key, ctx.allow_test)
+        self.module_exports(key, ctx.allow_test())
             .filter(|e| e.is_default)
             .find_map(
                 |exp| match (exp.source_module.as_ref(), exp.symbol.as_str()) {
@@ -443,32 +394,25 @@ impl<'a> FuncIndex<'a> {
         sym: &str,
         ctx: &mut LookupCtx<'_>,
     ) -> Option<FuncId> {
-        if !ctx
-            .seen
-            .insert(VisitKey::Subtree(root.clone(), sym.to_string()))
-        {
+        if !ctx.mark_visited(VisitKey::Subtree(root.clone(), sym.to_string())) {
             return None;
         }
         let in_root = |fid: FuncId| {
             let meta = &self.funcs[fid.0];
-            meta.module_path.is_same_or_child_of(root)
-                && (meta.visibility != Visibility::Private
-                    || ctx.caller_mod.is_same_or_child_of(&meta.module_path))
+            meta.module_path().is_same_or_child_of(root)
+                && (meta.visibility() != Visibility::Private
+                    || ctx.caller_mod().is_same_or_child_of(meta.module_path()))
         };
-        for layer in self.layers(ctx.allow_test, false) {
-            match layer.find_unique(ctx.lang, sym, in_root) {
+        for layer in self.layers(ctx.allow_test(), false) {
+            match layer.find_unique(ctx.lang(), sym, in_root) {
                 Ok(Some(fid)) => return Some(fid),
                 Err(()) => return None,
                 Ok(None) => {}
             }
         }
         let mut matched = None;
-        for l in self.layers(ctx.allow_test, false) {
-            for (_, exp_mod) in l
-                .exports_by_mod
-                .keys()
-                .filter(|(el, em)| *el == ctx.lang && em.is_same_or_child_of(root))
-            {
+        for l in self.layers(ctx.allow_test(), false) {
+            for exp_mod in l.export_modules_under(ctx.lang(), root) {
                 if let Some(fid) = ctx.branch(|b| self.resolve_in_module(exp_mod, sym, b)) {
                     if matched.is_some_and(|prev| prev != fid) {
                         return None;
@@ -487,11 +431,11 @@ impl<'a> FuncIndex<'a> {
         ctx: &mut LookupCtx<'_>,
     ) -> Option<FuncId> {
         let key = (caller.file_id, caller.module_path.clone(), name.to_string());
-        for layer in self.layers(ctx.allow_test, true) {
-            if let Some(&fid) = layer.free_file.get(&key) {
+        for layer in self.layers(ctx.allow_test(), true) {
+            if let Some(fid) = layer.free_in_file(&key) {
                 return Some(fid);
             }
-            if let Some(imps) = layer.named_imports.get(&(caller.file_id, name)) {
+            if let Some(imps) = layer.named_imports_for(caller.file_id, name) {
                 return self.resolve_named_imports(imps, ctx);
             }
         }
@@ -502,15 +446,15 @@ impl<'a> FuncIndex<'a> {
             return Some(fid);
         }
         if let Some(root) = file.implicit_scope_root.as_ref() {
-            ctx.seen.clear();
+            ctx.clear_visited();
             if let Some(fid) = self.resolve_in_subtree(root, name, ctx) {
                 return Some(fid);
             }
         }
-        self.wildcards(caller.file_id, ctx.allow_test)
+        self.wildcards(caller.file_id, ctx.allow_test())
             .find_map(|imp| {
                 let m = imp.resolved_module.as_ref()?;
-                ctx.seen.clear();
+                ctx.clear_visited();
                 if imp.target_scope == ImportTargetScope::ModuleTree {
                     self.resolve_in_subtree(m, name, ctx)
                 } else {
@@ -542,11 +486,9 @@ impl<'a> FuncIndex<'a> {
                 .collect()
         };
         let first = segs.first()?;
-        let named = self.layers(ctx.allow_test, true).find_map(|l| {
-            l.named_imports
-                .get(&(caller.file_id, first.as_str()))
-                .map(Vec::as_slice)
-        });
+        let named = self
+            .layers(ctx.allow_test(), true)
+            .find_map(|l| l.named_imports_for(caller.file_id, first.as_str()));
         if let Some(imps) = named {
             return ctx.resolve_unique(imps, |imp, bctx| {
                 let base = (imp.origin == ImportOrigin::Project)
@@ -566,18 +508,18 @@ impl<'a> FuncIndex<'a> {
                 .resolved_module
                 .clone()
                 .unwrap_or_else(|| caller.module_path.push(&decl.name));
-            ctx.seen.clear();
+            ctx.clear_visited();
             return self.resolve_in_module(&base.extend_segments(&segs[1..]), name, ctx);
         }
         let rel = caller.module_path.extend_segments(&segs);
         let abs = ModulePath::new(segs);
         for cand in [&rel, &abs] {
-            let key = (ctx.lang, cand.clone());
+            let key = (ctx.lang(), cand.clone());
             if self
-                .layers(ctx.allow_test, false)
-                .any(|l| l.known_modules.contains(&key))
+                .layers(ctx.allow_test(), false)
+                .any(|l| l.has_module(&key))
             {
-                ctx.seen.clear();
+                ctx.clear_visited();
                 return self.resolve_in_module(cand, name, ctx);
             }
         }
@@ -585,14 +527,14 @@ impl<'a> FuncIndex<'a> {
             .implicit_scope_root
             .as_ref()
             .is_some_and(|r| abs.is_same_or_child_of(r))
-            || self.wildcards(caller.file_id, ctx.allow_test).any(|i| {
+            || self.wildcards(caller.file_id, ctx.allow_test()).any(|i| {
                 i.target_scope == ImportTargetScope::ModuleTree
                     && i.resolved_module
                         .as_ref()
                         .is_some_and(|m| abs.is_same_or_child_of(m))
             });
         in_tree.then(|| {
-            ctx.seen.clear();
+            ctx.clear_visited();
             self.resolve_in_subtree(&abs, name, ctx)
         })?
     }

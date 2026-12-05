@@ -1,7 +1,7 @@
 use super::CohesionRuleId;
 use crate::ast::FileRole;
 use crate::ast::codebase::{Codebase, FuncId, IndexedFunc, IndexedType, TypeId};
-use crate::ast::item::{ExportDecl, Visibility};
+use crate::ast::item::{ExportDecl, MemberKind, TypeShape, Visibility};
 use crate::config::CohesionConfig;
 use crate::diagnostic::{Diagnostic, Span};
 use std::collections::{HashMap, HashSet};
@@ -41,12 +41,25 @@ pub(super) fn check_stateless_impl_methods(
             || codebase.file(func.file_id).is_test_file()
             || !func.decl.is_inherent_method()
             || func.decl.has_self_receiver()
+            || func.decl.member_kind == MemberKind::StaticOperator
         {
             continue;
         }
-        let returns_self = func.decl.returns_self_type()
-            || (func.resolved_owner.is_some() && func.resolved_return_type == func.resolved_owner);
-        if returns_self {
+        if func
+            .resolved_owner
+            .is_some_and(|oid| codebase.ty(oid).decl.shape == TypeShape::UninhabitedNamespace)
+        {
+            continue;
+        }
+        let returns_owner_or_subtype = func.decl.returns_self_type()
+            || match (func.resolved_owner, func.resolved_return_type) {
+                (Some(owner_id), Some(ret_id)) => codebase.type_conforms_to(ret_id, owner_id),
+                _ => false,
+            }
+            || func.decl.return_type.as_ref().is_some_and(|ret| {
+                func.decl.extension_constrained_types.contains(ret)
+            });
+        if returns_owner_or_subtype {
             continue;
         }
         let Some(owner) = func.decl.owner_type.as_deref() else {

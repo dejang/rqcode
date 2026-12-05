@@ -5,7 +5,17 @@ use crate::ast::item::{AssertionOutcome, FunctionBehaviorFacts};
 use crate::lang::common::{is_comment_kind, parse_numeric_literal, unquote_string_literal};
 
 pub(super) fn is_swift_assertion_name(name: &str) -> bool {
-    name.starts_with("XCTAssert") || matches!(name, "XCTFail" | "XCTUnwrap")
+    name.starts_with("XCTAssert")
+        || matches!(
+            name,
+            "XCTFail" | "XCTUnwrap" | "XCTExpectFailure" | "withKnownIssue" | "confirmation"
+        )
+}
+
+pub(super) fn is_swift_scoped_assertion(prefix: &str, member: &str) -> bool {
+    let tail = prefix.rsplit("::").next().unwrap_or(prefix);
+    (tail == "Issue" && member == "record")
+        || (tail == "Testing" && matches!(member, "withKnownIssue" | "confirmation"))
 }
 
 pub(super) struct SwiftBehavior<'a> {
@@ -174,6 +184,25 @@ impl<'a> SwiftBehavior<'a> {
         let Some(callee) = call_node.children().find(SwiftNode::is_named) else {
             return false;
         };
+        if callee.kind() == "navigation_expression"
+            && let Some(member) = syntax::extract_navigation_member(&callee)
+            && let Some(raw_target) = callee.field("target")
+        {
+            let target = expr::unwrap_transparent_callee(&raw_target);
+            let prefix = if target.kind() == "simple_identifier" {
+                Some(target.text().into_owned())
+            } else if target.kind() == "navigation_expression" {
+                expr::extract_qualified_type_path(&target)
+            } else {
+                None
+            };
+            if let Some(p) = prefix
+                && is_swift_scoped_assertion(&p, &member)
+            {
+                self.facts.record_assertion(AssertionOutcome::Other);
+                return false;
+            }
+        }
         let callee_text = callee.text();
         let name = callee_text.trim();
         if !is_swift_assertion_name(name) {

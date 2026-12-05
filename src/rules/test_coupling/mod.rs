@@ -1,3 +1,4 @@
+mod calls;
 mod escapes;
 mod hooks;
 mod imports;
@@ -16,8 +17,8 @@ use self::representation::check_repr_assertions;
 use self::surface::SurfaceChecker;
 use crate::ast::codebase::{Codebase, FileId, FuncId, IndexedFunc, IndexedType, TypeId};
 use crate::ast::item::{
-    CallKind, CallReceiver, ExportOrigin, FieldDecl, ImportDecl, ImportKind, ImportOrigin,
-    ImportTargetScope, Visibility,
+    ExportOrigin, FieldDecl, ImportDecl, ImportKind, ImportOrigin, ImportTargetScope, MemberKind,
+    Visibility,
 };
 use crate::ast::{LanguageId, ModulePath};
 use crate::config::{Config, TestCouplingConfig};
@@ -136,6 +137,7 @@ pub(super) struct TestCouplingIndex<'a> {
     prod_fields: HashMap<(TypeId, &'a str), &'a FieldDecl>,
     private_fields: HashMap<(TypeId, &'a str), &'a Span>,
     visible_fields: HashMap<(TypeId, &'a str), VisibleFieldMeta<'a>>,
+    visible_property_accessors: HashSet<(TypeId, &'a str)>,
 }
 
 impl<'a> TestCouplingIndex<'a> {
@@ -162,6 +164,7 @@ impl<'a> TestCouplingIndex<'a> {
             prod_fields: HashMap::new(),
             private_fields: HashMap::new(),
             visible_fields: HashMap::new(),
+            visible_property_accessors: HashSet::new(),
         };
         let mut tree_prefixes: HashMap<LanguageId, HashSet<&'a ModulePath>> = HashMap::new();
         let mut prod_mods_with_exports: HashSet<(LanguageId, &'a ModulePath)> = HashSet::new();
@@ -309,6 +312,10 @@ impl<'a> TestCouplingIndex<'a> {
         self.private_fields.get(&(type_id, field_name)).copied()
     }
 
+    pub(super) fn has_visible_property_accessor(&self, type_id: TypeId, name: &str) -> bool {
+        self.visible_property_accessors.contains(&(type_id, name))
+    }
+
     pub(super) fn visible_field(
         &self,
         type_id: TypeId,
@@ -354,6 +361,10 @@ impl<'a> TestCouplingIndex<'a> {
 
     pub(super) fn prod_methods_named(&self, lang: LanguageId, name: &str) -> &[FuncId] {
         nested_slice(&self.prod_methods_by_name, &lang, name)
+    }
+
+    pub(super) fn has_test_free_in_file(&self, file_id: FileId, name: &str) -> bool {
+        self.test_free_by_file_name.contains(&(file_id, name))
     }
 
     pub(super) fn is_test_func(&self, func: &IndexedFunc) -> bool {
@@ -412,6 +423,13 @@ impl<'a> TestCouplingIndex<'a> {
 
     fn index_functions(&mut self) {
         for func in self.codebase.functions() {
+            if func.decl.member_kind == MemberKind::PropertyAccessor
+                && func.decl.visibility != Visibility::Private
+                && let Some(owner_id) = func.resolved_owner
+            {
+                self.visible_property_accessors
+                    .insert((owner_id, func.decl.name.as_str()));
+            }
             if self.is_test_func(func) {
                 if func.decl.is_free_function() {
                     self.test_free_by_file_name
@@ -521,69 +539,5 @@ impl<'a> TestCouplingIndex<'a> {
                 .extend(MockingChecker::new(self, cfg).check());
         }
         summary.diagnostics
-    }
-
-    pub(super) fn resolve_prod_call(
-        &self,
-        caller: &'a IndexedFunc,
-        call_idx: usize,
-    ) -> Vec<FuncId> {
-        let lang = self.codebase.file(caller.file_id).language;
-        let call = &caller.decl.calls[call_idx];
-        let receiver_ty = caller
-            .resolved_call_receivers
-            .get(call_idx)
-            .copied()
-            .flatten();
-
-        match call.kind {
-            CallKind::Free => {
-                if self.is_test_func(caller)
-                    && self
-                        .test_free_by_file_name
-                        .contains(&(caller.file_id, call.callee.as_str()))
-                {
-                    return Vec::new();
-                }
-                imports::ImportResolver::new(self, lang).resolve_free_in_scope(
-                    caller.file_id,
-                    self.is_test_func(caller),
-                    &caller.module_path,
-                    call.callee.as_str(),
-                )
-            }
-            CallKind::SameModule => self
-                .prod_free_in_mod(lang, &caller.module_path, call.callee.as_str())
-                .to_vec(),
-            CallKind::Method => receiver_ty.map_or_else(Vec::new, |owner_id| {
-                self.prod_methods_by_owner_name
-                    .get(&(owner_id, call.callee.as_str()))
-                    .cloned()
-                    .unwrap_or_default()
-            }),
-            CallKind::Scoped => {
-                if let Some(owner_id) = receiver_ty {
-                    return self
-                        .prod_methods_by_owner_name
-                        .get(&(owner_id, call.callee.as_str()))
-                        .cloned()
-                        .unwrap_or_default();
-                }
-                let resolver = imports::ImportResolver::new(self, lang);
-                match call.receiver.as_ref() {
-                    Some(CallReceiver::Module(target_mod)) => resolver.resolve_module_free_call(
-                        target_mod,
-                        call.callee.as_str(),
-                        (!self.is_test_func(caller)).then_some(&caller.module_path),
-                    ),
-                    Some(CallReceiver::Named(path)) => resolver.resolve_scoped_free_call(
-                        caller,
-                        path.as_str(),
-                        call.callee.as_str(),
-                    ),
-                    _ => Vec::new(),
-                }
-            }
-        }
     }
 }

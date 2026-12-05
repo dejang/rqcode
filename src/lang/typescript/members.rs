@@ -6,7 +6,8 @@ use super::props::{self, ExtractedParams};
 use super::syntax;
 use crate::ast::item::{
     ConditionalGuard, ExportBinding, FieldDecl, FunctionDecl, FunctionRole, InterfaceImpl,
-    ParamAccess, ParamDecl, SubclassPolicy, TypeDecl, TypeKind, TypeRef, Visibility,
+    MemberKind,
+    ParamAccess, ParamDecl, SubclassPolicy, TypeDecl, TypeKind, TypeRef, TypeShape, Visibility,
 };
 use crate::lang::common::FunctionHeader;
 
@@ -133,6 +134,7 @@ impl<'a, 'b> TsMemberExtractor<'a, 'b> {
             export_binding: ExportBinding::from_is_default(meta.is_default_export),
             has_implicit_field_readers: false,
             is_immutable_record,
+            shape: TypeShape::Standard,
             subclass_policy,
             base_types,
             fields: class_fields.fields,
@@ -182,23 +184,33 @@ impl<'a, 'b> TsMemberExtractor<'a, 'b> {
             &extracted.default_exprs,
         );
 
-        Some(body.into_function_decl(
-            FunctionHeader {
-                name,
-                owner_type: Some(owner_name.to_string()),
-                is_interface_impl: is_component_lifecycle,
-                interface_name: None,
-                self_receiver,
-                visibility: syntax::extract_visibility(node),
-                explicit_visibility: syntax::has_explicit_visibility(node),
-                export_binding: ExportBinding::Standard,
-                is_lifecycle: is_ctor || is_component_lifecycle,
-                role,
-                params: extracted.params,
-                return_type,
-            },
-            self.ctx.tree().node_span(node),
-        ))
+        let member_kind = if syntax::has_modifier_token(node, "get")
+            || syntax::has_modifier_token(node, "set")
+        {
+            MemberKind::PropertyAccessor
+        } else {
+            MemberKind::Regular
+        };
+        let decl = body
+            .into_function_decl(
+                FunctionHeader {
+                    name,
+                    owner_type: Some(owner_name.to_string()),
+                    is_interface_impl: is_component_lifecycle,
+                    interface_name: None,
+                    self_receiver,
+                    visibility: syntax::extract_visibility(node),
+                    explicit_visibility: syntax::has_explicit_visibility(node),
+                    export_binding: ExportBinding::Standard,
+                    is_lifecycle: is_ctor || is_component_lifecycle,
+                    role,
+                    params: extracted.params,
+                    return_type,
+                },
+                self.ctx.tree().node_span(node),
+            )
+            .with_member_kind(member_kind);
+        Some(decl)
     }
 
     pub(super) fn extract_interface(&self, node: &TsNode<'a>, meta: DeclMeta) -> Option<TypeDecl> {
@@ -231,6 +243,7 @@ impl<'a, 'b> TsMemberExtractor<'a, 'b> {
             export_binding: ExportBinding::from_is_default(meta.is_default_export),
             has_implicit_field_readers: false,
             is_immutable_record: false,
+            shape: TypeShape::Standard,
             subclass_policy: SubclassPolicy::Closed,
             base_types: Vec::new(),
             fields,
@@ -249,6 +262,7 @@ impl<'a, 'b> TsMemberExtractor<'a, 'b> {
             export_binding: ExportBinding::from_is_default(meta.is_default_export),
             has_implicit_field_readers: false,
             is_immutable_record: false,
+            shape: TypeShape::Standard,
             subclass_policy: SubclassPolicy::Closed,
             base_types: Vec::new(),
             fields: Vec::new(),
@@ -270,11 +284,11 @@ impl<'a, 'b> TsMemberExtractor<'a, 'b> {
         {
             let type_name = prop_type_hint.and_then(syntax::extract_type_ref);
             return ExtractedParams {
-                params: vec![ParamDecl {
-                    name: single.text().into_owned(),
+                params: vec![ParamDecl::positional(
+                    single.text().into_owned(),
                     type_name,
-                    access: ParamAccess::Owned,
-                }],
+                    ParamAccess::Owned,
+                )],
                 local_bindings: Vec::new(),
                 default_exprs: Vec::new(),
             };
@@ -320,10 +334,16 @@ impl<'a, 'b> TsMemberExtractor<'a, 'b> {
                 if let Some(default_val) = child.field("value") {
                     out.default_exprs.push(default_val);
                 }
+                let has_default =
+                    child.kind() == "optional_parameter" || child.field("value").is_some();
                 out.params.push(ParamDecl {
                     name: String::new(),
+                    label: None,
                     type_name: param_ty,
                     access: ParamAccess::Owned,
+                    has_default,
+                    is_variadic: false,
+                    is_callable: false,
                 });
                 continue;
             }
@@ -354,10 +374,19 @@ impl<'a, 'b> TsMemberExtractor<'a, 'b> {
             if let Some(default_val) = child.field("value") {
                 out.default_exprs.push(default_val);
             }
+            let has_default =
+                child.kind() == "optional_parameter" || child.field("value").is_some();
+            let is_variadic = child
+                .field("pattern")
+                .is_some_and(|p| p.kind() == "rest_pattern");
             out.params.push(ParamDecl {
                 name: param_name,
+                label: None,
                 type_name,
                 access: ParamAccess::Owned,
+                has_default,
+                is_variadic,
+                is_callable: false,
             });
         }
         out

@@ -394,6 +394,7 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
                     callee: String::from("default"),
                     receiver: Some(CallReceiver::Module(target_mod)),
                     arg_receivers: Vec::new(),
+                    args: None,
                     is_assertion: false,
                     span,
                 });
@@ -409,6 +410,7 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
                     callee: func_node.text().into_owned(),
                     receiver: None,
                     arg_receivers,
+                    args: None,
                     is_assertion,
                     span,
                 });
@@ -458,6 +460,7 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
                 callee,
                 receiver: Some(CallReceiver::SelfInstance),
                 arg_receivers,
+                args: None,
                 is_assertion,
                 span,
             }),
@@ -476,6 +479,7 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
                     callee,
                     receiver: Some(receiver),
                     arg_receivers,
+                    args: None,
                     is_assertion,
                     span,
                 });
@@ -518,6 +522,7 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
                 callee,
                 receiver: Some(CallReceiver::Named(obj_name)),
                 arg_receivers,
+                args: None,
                 is_assertion,
                 span,
             });
@@ -567,6 +572,7 @@ impl<'a, 'b> TsBodyWalker<'a, 'b> {
                 callee,
                 receiver: Some(receiver),
                 arg_receivers,
+                args: None,
                 is_assertion,
                 span,
             });

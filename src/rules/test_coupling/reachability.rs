@@ -226,7 +226,7 @@ impl<'a> ReachabilityChecker<'a> {
     fn resolved_call_edges(&self, func: &'a IndexedFunc) -> Vec<FuncId> {
         let mut edges = Vec::new();
         for (call_idx, call) in func.decl.calls.iter().enumerate() {
-            edges.extend(self.index.resolve_prod_call(func, call_idx));
+            edges.extend(super::calls::ProdCallResolver::new(self.index).resolve(func, call_idx));
             let receiver_ty = func
                 .resolved_call_receivers
                 .get(call_idx)
@@ -255,7 +255,7 @@ impl<'a> ReachabilityChecker<'a> {
         let lang = codebase.file(func.file_id).language;
         for (call_idx, call) in func.decl.calls.iter().enumerate() {
             let before = edges.len();
-            edges.extend(self.index.resolve_prod_call(func, call_idx));
+            edges.extend(super::calls::ProdCallResolver::new(self.index).resolve(func, call_idx));
 
             let receiver_ty = func
                 .resolved_call_receivers

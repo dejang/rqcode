@@ -5,7 +5,7 @@ use super::syntax;
 use super::{RustConventions, TsNode};
 use crate::ast::item::{
     ConditionalGuard, ExportBinding, ExportDecl, FieldDecl, FunctionDecl, FunctionRole, ImportDecl,
-    InterfaceImpl, ModuleDecl, ParamAccess, SubclassPolicy, TypeDecl, TypeKind, TypeRef,
+    InterfaceImpl, ModuleDecl, ParamAccess, SubclassPolicy, TypeDecl, TypeKind, TypeRef, TypeShape,
     Visibility,
 };
 use crate::ast::{BarrelKind, FileAst, FileRole, ModulePath, SyntaxTree};
@@ -189,6 +189,7 @@ impl<'a> RustExtractor<'a> {
             export_binding: ExportBinding::Standard,
             has_implicit_field_readers,
             is_immutable_record: false,
+            shape: TypeShape::Standard,
             subclass_policy: SubclassPolicy::Closed,
             base_types: Vec::new(),
             fields,
@@ -266,6 +267,9 @@ impl<'a> RustExtractor<'a> {
         let name = node.field("name")?.text().into_owned();
         let annotations = syntax::extract_derives(attrs);
         let has_implicit_field_readers = syntax::has_implicit_field_readers(&annotations);
+        let has_variants = node
+            .field("body")
+            .is_some_and(|b| b.children().any(|c| c.kind() == "enum_variant"));
         Some(TypeDecl {
             name,
             kind: TypeKind::Enum,
@@ -274,6 +278,11 @@ impl<'a> RustExtractor<'a> {
             export_binding: ExportBinding::Standard,
             has_implicit_field_readers,
             is_immutable_record: false,
+            shape: if has_variants {
+                TypeShape::Standard
+            } else {
+                TypeShape::UninhabitedNamespace
+            },
             subclass_policy: SubclassPolicy::Closed,
             base_types: Vec::new(),
             fields: Vec::new(),
@@ -296,6 +305,7 @@ impl<'a> RustExtractor<'a> {
             export_binding: ExportBinding::Standard,
             has_implicit_field_readers: false,
             is_immutable_record: false,
+            shape: TypeShape::Standard,
             subclass_policy: SubclassPolicy::Closed,
             base_types: {
                 let scope = self.module_scope();

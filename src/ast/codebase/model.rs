@@ -61,6 +61,7 @@ pub struct IndexedFunc {
     pub resolved_local_types: HashMap<String, TypeId>,
     pub resolved_call_receivers: Vec<Option<TypeId>>,
     pub resolved_callees: Vec<Option<FuncId>>,
+    pub ambiguous_callees: HashMap<usize, Vec<FuncId>>,
     pub resolved_field_accesses: Vec<Option<TypeId>>,
     pub resolved_field_inits: Vec<ResolvedFieldInit>,
     pub resolved_escape_targets: Vec<Option<TypeId>>,
@@ -86,6 +87,15 @@ impl IndexedFunc {
     #[must_use]
     pub fn is_lifecycle_constructor(&self) -> bool {
         self.decl.is_lifecycle && !self.decl.has_self_receiver() && self.returns_owner_type()
+    }
+
+    /// Iterate all resolved callee IDs, including ambiguous overload candidates.
+    pub fn all_callee_ids(&self) -> impl Iterator<Item = FuncId> + '_ {
+        self.resolved_callees
+            .iter()
+            .flatten()
+            .copied()
+            .chain(self.ambiguous_callees.values().flatten().copied())
     }
 
     /// Whether this function directly performs any completed assertion (excluding incomplete

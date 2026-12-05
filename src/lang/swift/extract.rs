@@ -1,8 +1,9 @@
-use super::members::{MemberContext, SwiftTypeIndex, qualify_name, subscript_body_node};
-use super::{SwiftConventions, SwiftNode, coupling, expr, syntax};
+use super::index::{SwiftTypeIndex, qualify_name};
+use super::members::{MemberContext, SwiftMemberBuilder, subscript_body_node};
+use super::{SwiftConventions, SwiftNode, args, coupling, expr, syntax};
 use crate::ast::item::{
     ConditionalGuard, ExportBinding, ExportDecl, FieldDecl, FunctionDecl, ImportDecl,
-    InterfaceImpl, SubclassPolicy, TypeDecl, TypeKind, Visibility,
+    InterfaceImpl, SubclassPolicy, TypeDecl, TypeKind, TypeShape, Visibility,
 };
 use crate::ast::{BarrelKind, FileAst, FileRole, ModulePath, SyntaxTree};
 
@@ -46,9 +47,13 @@ impl<'a> SwiftExtractor<'a> {
             module_path,
             file_role,
             conventions,
-            index: SwiftTypeIndex::new(tree, conventions),
+            index: SwiftTypeIndex::new(conventions),
             out: ExtractedItems::default(),
         }
+    }
+
+    fn members(&self) -> SwiftMemberBuilder<'a, '_> {
+        SwiftMemberBuilder::new(self.tree, self.conventions, &self.index)
     }
 
     pub(super) fn extract_file(mut self) -> FileAst {
@@ -135,10 +140,11 @@ impl<'a> SwiftExtractor<'a> {
             "class_declaration" => self.extract_class_like(node, decl_ctx),
             "protocol_declaration" => self.extract_protocol(node, decl_ctx),
             "function_declaration" => {
-                if let Some(func) =
-                    self.index
-                        .build_free_function(node, in_test_context, self.file_role)
-                {
+                if let Some(func) = self.members().build_free_function(
+                    node,
+                    in_test_context,
+                    self.file_role,
+                ) {
                     self.out.functions.push(func.with_conditional_guard(guard));
                 }
             }
@@ -236,9 +242,14 @@ impl<'a> SwiftExtractor<'a> {
             default_vis: member_default_vis,
             in_test_context: decl.in_test_context,
             has_main_attr: annotations.iter().any(|a| a == "main"),
+            constrained_types: &[],
         };
 
         let mut fields = Vec::new();
+        let has_enum_cases = kind == TypeKind::Enum
+            && body
+                .as_ref()
+                .is_some_and(|b| b.children().any(|c| c.kind() == "enum_entry"));
         if let Some(body_node) = body {
             self.extract_body_members(&body_node, ctx, decl.guard, Some(&mut fields));
         }
@@ -251,6 +262,11 @@ impl<'a> SwiftExtractor<'a> {
         } else {
             SubclassPolicy::Closed
         };
+        let shape = if kind == TypeKind::Enum && !has_enum_cases && fields.is_empty() {
+            TypeShape::UninhabitedNamespace
+        } else {
+            TypeShape::Standard
+        };
         self.out.types.push(TypeDecl {
             name,
             kind,
@@ -259,6 +275,7 @@ impl<'a> SwiftExtractor<'a> {
             export_binding: ExportBinding::Standard,
             has_implicit_field_readers,
             is_immutable_record: false,
+            shape,
             subclass_policy,
             base_types,
             fields,
@@ -288,6 +305,7 @@ impl<'a> SwiftExtractor<'a> {
         let (_, ext_impls) =
             coupling::extract_inheritance(node, &owner_name, in_test_context, true, self.tree);
         self.out.interface_impls.extend(ext_impls);
+        let constrained_types = syntax::extract_extension_constrained_types(node);
         let ctx = MemberContext {
             owner_name: &owner_name,
             owner_kind: None,
@@ -295,6 +313,7 @@ impl<'a> SwiftExtractor<'a> {
             default_vis: syntax::extract_visibility(node, Visibility::Internal),
             in_test_context,
             has_main_attr: false,
+            constrained_types: &constrained_types,
         };
         if let Some(body_node) = node.field("body") {
             self.extract_body_members(&body_node, ctx, guard, None);
@@ -325,27 +344,21 @@ impl<'a> SwiftExtractor<'a> {
                     self.extract_member_property(&member, ctx, guard, owner_fields.as_deref_mut());
                 }
                 "function_declaration" => {
-                    if let Some(func) = self.index.build_method(&member, ctx) {
+                    if let Some(func) = self.members().build_method(&member, ctx) {
                         self.out.functions.push(func.with_conditional_guard(guard));
                     }
                 }
-                "init_declaration" => {
+                "init_declaration" | "deinit_declaration" => {
+                    let is_init = member.kind() == "init_declaration";
                     let func = self
-                        .index
-                        .build_lifecycle_method(&member, ctx, true)
-                        .with_conditional_guard(guard);
-                    self.out.functions.push(func);
-                }
-                "deinit_declaration" => {
-                    let func = self
-                        .index
-                        .build_lifecycle_method(&member, ctx, false)
+                        .members()
+                        .build_lifecycle_method(&member, ctx, is_init)
                         .with_conditional_guard(guard);
                     self.out.functions.push(func);
                 }
                 "subscript_declaration" => {
                     let func = self
-                        .index
+                        .members()
                         .build_subscript(&member, ctx)
                         .with_conditional_guard(guard);
                     self.out.functions.push(func);
@@ -374,18 +387,20 @@ impl<'a> SwiftExtractor<'a> {
                     if !ctx.in_test_context {
                         syntax::collect_leaf_idents(computed, &mut self.out.top_level_idents);
                     }
-                } else if let Some(func) = self
-                    .index
-                    .build_computed_property(node, &binding, ctx, visibility)
-                {
-                    self.out.functions.push(func.with_conditional_guard(guard));
+                } else {
+                    for func in self
+                        .members()
+                        .build_computed_property(node, &binding, ctx, visibility)
+                    {
+                        self.out.functions.push(func.with_conditional_guard(guard));
+                    }
                 }
                 continue;
             }
 
             if binding.observer_block.is_some()
                 && let Some(func) = self
-                    .index
+                    .members()
                     .build_property_observer(node, &binding, ctx, visibility, is_static)
             {
                 self.out.functions.push(func.with_conditional_guard(guard));
@@ -432,45 +447,42 @@ impl<'a> SwiftExtractor<'a> {
         for member in body.children() {
             match member.kind().as_ref() {
                 "function_declaration" => {
-                    if let Some(func) = self.index.build_test_function(
+                    if let Some(func) = self.members().build_test_function(
                         &member,
                         allow_xctest_prefix,
                         &mut param_names,
                     ) {
-                        self.out.functions.push(func);
+                        self.out
+                            .functions
+                            .push(func.with_test_container(container_name.to_string()));
                     }
                 }
-                "init_declaration" => {
-                    let params = syntax::extract_parameters(
-                        &member,
-                        &self.conventions.transparent_type_wrappers,
-                    );
-                    self.out.functions.push(self.index.build_test_helper_body(
-                        &member,
-                        String::from("init"),
-                        params,
-                        member.field("body"),
-                    ));
-                }
-                "deinit_declaration" => {
-                    self.out.functions.push(self.index.build_test_helper_body(
-                        &member,
-                        String::from("deinit"),
-                        Vec::new(),
-                        member.field("body"),
-                    ));
-                }
-                "subscript_declaration" => {
-                    let params = syntax::extract_parameters(
-                        &member,
-                        &self.conventions.transparent_type_wrappers,
-                    );
-                    self.out.functions.push(self.index.build_test_helper_body(
-                        &member,
-                        String::from("subscript"),
-                        params,
-                        subscript_body_node(&member),
-                    ));
+                "init_declaration" | "deinit_declaration" | "subscript_declaration" => {
+                    let (name, params, body_node) = match member.kind().as_ref() {
+                        "init_declaration" => (
+                            String::from("init"),
+                            args::extract_parameters(
+                                &member,
+                                &self.conventions.transparent_type_wrappers,
+                            ),
+                            member.field("body"),
+                        ),
+                        "deinit_declaration" => {
+                            (String::from("deinit"), Vec::new(), member.field("body"))
+                        }
+                        _ => (
+                            String::from("subscript"),
+                            args::extract_parameters(
+                                &member,
+                                &self.conventions.transparent_type_wrappers,
+                            ),
+                            subscript_body_node(&member),
+                        ),
+                    };
+                    let func = self
+                        .members()
+                        .build_test_helper_body(&member, name, params, body_node);
+                    self.out.functions.push(func);
                 }
                 "property_declaration" => {
                     for binding in syntax::extract_property_bindings(&member) {
@@ -484,12 +496,14 @@ impl<'a> SwiftExtractor<'a> {
                         .into_iter()
                         .flatten()
                         {
-                            self.out.functions.push(self.index.build_test_helper_body(
-                                &member,
-                                name.clone(),
-                                Vec::new(),
-                                Some(body_node),
-                            ));
+                            self.out
+                                .functions
+                                .push(self.members().build_test_helper_body(
+                                    &member,
+                                    name.clone(),
+                                    Vec::new(),
+                                    Some(body_node),
+                                ));
                         }
                     }
                 }
@@ -549,6 +563,7 @@ impl<'a> SwiftExtractor<'a> {
             export_binding: ExportBinding::Standard,
             has_implicit_field_readers: false,
             is_immutable_record: false,
+            shape: TypeShape::Standard,
             subclass_policy: SubclassPolicy::Closed,
             base_types,
             fields,

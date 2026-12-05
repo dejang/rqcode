@@ -40,7 +40,12 @@ impl<'a> TrivialityAnalyzer<'a> {
         let func = self.index.codebase().func(func_id);
         let tree = &func.decl.body_tree;
         debug_assert_eq!(func.decl.calls.len(), func.resolved_callees.len());
-        let resolved_call_count = func.resolved_callees.iter().flatten().count();
+        let resolved_call_count = func
+            .resolved_callees
+            .iter()
+            .enumerate()
+            .filter(|(idx, r)| r.is_some() || func.ambiguous_callees.contains_key(idx))
+            .count();
         let mut trivial = !self.index.is_test_code(func)
             && !tree.is_empty()
             && tree.len() <= self.max_trivial_nodes
@@ -81,7 +86,7 @@ impl<'a> TrivialityAnalyzer<'a> {
         }
 
         if trivial {
-            for &callee_id in func.resolved_callees.iter().flatten() {
+            for callee_id in func.all_callee_ids() {
                 if !self.eval(callee_id) {
                     trivial = false;
                     break;
@@ -154,10 +159,12 @@ pub(super) fn effective_complexity(
         if depth >= max_depth {
             continue;
         }
-        for &callee_id in cur.resolved_callees.iter().flatten() {
+        for callee_id in cur.all_callee_ids() {
             let callee = index.codebase().func(callee_id);
             if !index.is_test_code(callee)
-                && callee.decl.visibility != Visibility::Public
+                && (callee.decl.visibility != Visibility::Public
+                    || (callee.resolved_owner.is_some()
+                        && callee.resolved_owner == target.resolved_owner))
                 && callee.module_path == target.module_path
                 && visited.insert(callee_id)
             {

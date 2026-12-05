@@ -1,9 +1,11 @@
+mod args;
 mod behavior;
 mod body;
 mod calls;
 mod coupling;
 mod expr;
 mod extract;
+mod index;
 mod members;
 mod normalize;
 mod syntax;

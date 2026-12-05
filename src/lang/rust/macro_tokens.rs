@@ -293,6 +293,7 @@ impl<'a, 'b> MacroTokenScanner<'a, 'b> {
                 callee: ident,
                 receiver: None,
                 arg_receivers: Vec::new(),
+                args: None,
                 is_assertion: false,
                 span: self.tree.nodes_span(&nodes[start], &nodes[after_tf]),
             });
@@ -335,6 +336,7 @@ impl<'a, 'b> MacroTokenScanner<'a, 'b> {
                         callee: callee.clone(),
                         receiver: None,
                         arg_receivers: Vec::new(),
+                        args: None,
                         is_assertion: false,
                         span: self.tree.nodes_span(&nodes[start], &nodes[after_tf]),
                     });
@@ -363,6 +365,7 @@ impl<'a, 'b> MacroTokenScanner<'a, 'b> {
                     callee: callee.clone(),
                     receiver: syntax::rust_scoped_receiver(ty_path.clone()),
                     arg_receivers: Vec::new(),
+                    args: None,
                     is_assertion: false,
                     span: self.tree.nodes_span(&nodes[start], &nodes[after_tf]),
                 });
@@ -432,6 +435,7 @@ impl<'a, 'b> MacroTokenScanner<'a, 'b> {
                     callee: member,
                     receiver,
                     arg_receivers: Vec::new(),
+                    args: None,
                     is_assertion,
                     span: self.tree.nodes_span(&nodes[span_start], &nodes[after_tf]),
                 });

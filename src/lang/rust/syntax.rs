@@ -135,11 +135,7 @@ pub(super) fn extract_function_params(node: &TsNode<'_>) -> (Option<ParamAccess>
             if name == "self" {
                 self_receiver = Some(access);
             } else {
-                params.push(ParamDecl {
-                    name,
-                    type_name,
-                    access,
-                });
+                params.push(ParamDecl::positional(name, type_name, access));
             }
         }
     }

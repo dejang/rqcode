@@ -359,6 +359,46 @@ impl<'a, 'b> SwiftBodyWalker<'a, 'b> {
 
     fn visit_property_declaration(&mut self, node: &SwiftNode<'a>) {
         for binding in syntax::extract_property_bindings(node) {
+            if let Some(ref ty_ann) = binding.type_annotation {
+                let mut stack = vec![ty_ann.clone()];
+                while let Some(cur) = stack.pop() {
+                    if cur.kind() == "type_identifier" {
+                        let txt = cur.text();
+                        let trimmed = txt.trim();
+                        if matches!(
+                            trimmed,
+                            "Int8"
+                                | "Int16"
+                                | "Int32"
+                                | "Int64"
+                                | "UInt"
+                                | "UInt8"
+                                | "UInt16"
+                                | "UInt32"
+                                | "UInt64"
+                                | "Float"
+                                | "Float16"
+                                | "Float32"
+                                | "Float64"
+                                | "Double"
+                                | "CGFloat"
+                                | "Decimal"
+                                | "Data"
+                                | "Date"
+                                | "URL"
+                                | "UUID"
+                        ) {
+                            self.acc
+                                .behavior_mut()
+                                .record_domain_symbol(format!("type:{trimmed}"));
+                        }
+                    } else {
+                        for child in cur.children() {
+                            stack.push(child);
+                        }
+                    }
+                }
+            }
             if let Some(name) = expr::extract_pattern_name(&binding.pattern) {
                 let origin = match binding
                     .type_annotation

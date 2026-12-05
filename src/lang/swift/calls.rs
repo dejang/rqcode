@@ -1,9 +1,9 @@
 use super::SwiftNode;
-use super::behavior;
+use super::{args, behavior};
 use super::expr::{self, SwiftBodyContext};
 use super::syntax;
 use crate::ast::SyntaxTree;
-use crate::ast::item::{CallKind, CallReceiver, CallSite, TypeRef};
+use crate::ast::item::{CallArg, CallKind, CallReceiver, CallSite, TypeRef};
 use crate::diagnostic::Span;
 use crate::lang::common::BodyAccumulator;
 use std::collections::HashSet;
@@ -39,20 +39,26 @@ impl<'a, 'b> SwiftCallRecorder<'a, 'b> {
                 .push_constructed_type(TypeRef::Named(String::from(ty)));
             return;
         }
+        let args = args::extract_call_args(call_node);
         match kind.as_ref() {
-            "simple_identifier" => self.record_simple_call(&callee, span),
+            "simple_identifier" => self.record_simple_call(&callee, args, span),
             "navigation_expression" => {
                 if let Some(member) = syntax::extract_navigation_member(&callee)
                     && let Some(raw_target) = callee.field("target")
                 {
-                    self.record_navigation_call(&raw_target, member, span);
+                    self.record_navigation_call(&raw_target, member, args, span);
                 }
             }
             _ => {}
         }
     }
 
-    fn record_simple_call(&mut self, ident: &SwiftNode<'a>, span: Span) {
+    fn record_simple_call(
+        &mut self,
+        ident: &SwiftNode<'a>,
+        args: Option<Vec<CallArg>>,
+        span: Span,
+    ) {
         let name = ident.text().into_owned();
         if behavior::is_swift_assertion_name(&name) {
             self.acc.push_call(CallSite {
@@ -60,6 +66,7 @@ impl<'a, 'b> SwiftCallRecorder<'a, 'b> {
                 callee: name,
                 receiver: None,
                 arg_receivers: Vec::new(),
+                args,
                 is_assertion: true,
                 span,
             });
@@ -71,6 +78,7 @@ impl<'a, 'b> SwiftCallRecorder<'a, 'b> {
                 Vec::new(),
                 span,
             );
+            self.acc.set_last_call_args(args);
         } else if syntax::is_uppercase_ident(&name) {
             self.acc.record_scoped_type_call(
                 CallReceiver::Named(name.clone()),
@@ -79,6 +87,7 @@ impl<'a, 'b> SwiftCallRecorder<'a, 'b> {
                 Vec::new(),
                 span,
             );
+            self.acc.set_last_call_args(args);
         } else if let Some(receiver) = self
             .ctx
             .implicit_self_call_receiver(self.shadowed, name.as_str())
@@ -88,6 +97,7 @@ impl<'a, 'b> SwiftCallRecorder<'a, 'b> {
                 callee: name,
                 receiver: Some(receiver),
                 arg_receivers: Vec::new(),
+                args,
                 is_assertion: false,
                 span,
             });
@@ -97,13 +107,32 @@ impl<'a, 'b> SwiftCallRecorder<'a, 'b> {
                 callee: name,
                 receiver: None,
                 arg_receivers: Vec::new(),
+                args,
                 is_assertion: false,
                 span,
             });
         }
     }
 
-    fn record_type_member_call(&mut self, prefix: String, member: String, span: Span) {
+    fn record_type_member_call(
+        &mut self,
+        prefix: String,
+        member: String,
+        args: Option<Vec<CallArg>>,
+        span: Span,
+    ) {
+        if behavior::is_swift_scoped_assertion(&prefix, &member) {
+            self.acc.push_call(CallSite {
+                kind: CallKind::Scoped,
+                callee: member,
+                receiver: Some(CallReceiver::Named(prefix)),
+                arg_receivers: Vec::new(),
+                args,
+                is_assertion: true,
+                span,
+            });
+            return;
+        }
         let (ty_name, callee) = if syntax::is_uppercase_ident(&member) {
             (format!("{prefix}::{member}"), String::from("init"))
         } else {
@@ -116,9 +145,16 @@ impl<'a, 'b> SwiftCallRecorder<'a, 'b> {
             Vec::new(),
             span,
         );
+        self.acc.set_last_call_args(args);
     }
 
-    fn record_navigation_call(&mut self, raw_target: &SwiftNode<'a>, member: String, span: Span) {
+    fn record_navigation_call(
+        &mut self,
+        raw_target: &SwiftNode<'a>,
+        member: String,
+        args: Option<Vec<CallArg>>,
+        span: Span,
+    ) {
         let mut target = expr::unwrap_transparent_callee(raw_target);
         while target.kind() == "as_expression"
             && target
@@ -145,17 +181,18 @@ impl<'a, 'b> SwiftCallRecorder<'a, 'b> {
                         Vec::new(),
                         span,
                     );
+                    self.acc.set_last_call_args(args);
                     return;
                 }
                 if syntax::is_uppercase_ident(&obj_name) {
-                    self.record_type_member_call(obj_name, member, span);
+                    self.record_type_member_call(obj_name, member, args, span);
                     return;
                 }
                 self.ctx.named_call_receiver(self.shadowed, obj_name)
             }
             "navigation_expression" => {
                 if let Some(qualified) = expr::extract_qualified_type_path(&target) {
-                    self.record_type_member_call(qualified, member, span);
+                    self.record_type_member_call(qualified, member, args, span);
                     return;
                 }
                 self.extract_navigation_receiver(&target)
@@ -167,6 +204,7 @@ impl<'a, 'b> SwiftCallRecorder<'a, 'b> {
             callee: member,
             receiver: Some(receiver),
             arg_receivers: Vec::new(),
+            args,
             is_assertion: false,
             span,
         });

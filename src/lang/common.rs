@@ -408,6 +408,7 @@ pub(crate) struct ExprOrigin {
     receiver: Option<CallReceiver>,
     callee: Option<String>,
     call_kind: Option<CallKind>,
+    call_args: Option<Vec<crate::ast::item::CallArg>>,
 }
 
 impl ExprOrigin {
@@ -431,6 +432,11 @@ impl ExprOrigin {
         }
     }
 
+    pub(crate) fn with_call_args(mut self, args: Option<Vec<crate::ast::item::CallArg>>) -> Self {
+        self.call_args = args;
+        self
+    }
+
     pub(crate) fn into_type(self) -> Option<TypeRef> {
         self.ty
     }
@@ -444,6 +450,7 @@ impl ExprOrigin {
                     self.receiver,
                     callee,
                     self.call_kind.unwrap_or(CallKind::Free),
+                    self.call_args,
                 )
             }),
         }
@@ -456,6 +463,7 @@ impl ExprOrigin {
             init_receiver: self.receiver,
             init_callee: self.callee,
             init_call_kind: self.call_kind,
+            init_args: self.call_args,
         })
     }
 }

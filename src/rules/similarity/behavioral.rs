@@ -1,72 +1,11 @@
+use super::signatures::{NumericSig, StringSig, SutStringContext};
 use super::{SimilarityRuleId, boundaries_compatible, boundary_projection, ordered_pair};
 use crate::ast::LanguageId;
 use crate::ast::codebase::{Codebase, FuncId, IndexedFunc, TypeId};
 use crate::ast::item::{AssertionOutcome, BoundaryClass, CallKind, CallReceiver, NumericValue};
 use crate::config::SimilarityConfig;
 use crate::diagnostic::{Diagnostic, Severity};
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-
-#[repr(u8)]
-enum CharClassBit {
-    Digit = 1 << 0,
-    Lower = 1 << 1,
-    Upper = 1 << 2,
-    Space = 1 << 3,
-    NonAscii = 1 << 4,
-}
-
-#[repr(u8)]
-enum OrderingBit {
-    Less = 1 << 0,
-    Equal = 1 << 1,
-    Greater = 1 << 2,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
-struct CharClassFlags(u8);
-
-impl CharClassFlags {
-    fn observe(&mut self, ch: char) {
-        if ch.is_ascii_digit() {
-            self.0 |= CharClassBit::Digit as u8;
-        } else if ch.is_ascii_lowercase() {
-            self.0 |= CharClassBit::Lower as u8;
-        } else if ch.is_ascii_uppercase() {
-            self.0 |= CharClassBit::Upper as u8;
-        } else if ch.is_whitespace() {
-            self.0 |= CharClassBit::Space as u8;
-        } else if !ch.is_ascii() {
-            self.0 |= CharClassBit::NonAscii as u8;
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum StringLenClass {
-    Empty,
-    Single,
-    Many,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum StringSig {
-    Exact(String),
-    PunctShape {
-        classes: CharClassFlags,
-        len_class: StringLenClass,
-        len_bucket: Option<(usize, bool)>,
-        len_rel_numerics: u8,
-        punct: String,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-enum NumericSig {
-    Empty,
-    Thresholds(Vec<(usize, bool, Ordering)>),
-    RankOrder(Vec<(usize, Ordering)>),
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct BehavioralSignature {
@@ -189,20 +128,12 @@ impl ReachableTargets {
             }
             for (idx, call) in func.decl.calls.iter().enumerate() {
                 if let Some(callee_id) = func.resolved_callees.get(idx).copied().flatten() {
-                    let callee = codebase.func(callee_id);
-                    let callee_file = codebase.file(callee.file_id);
-                    if callee_file.language != test_lang {
-                        continue;
-                    }
-                    if callee.decl.role.is_test_code() || callee_file.is_test_file() {
-                        worklist.push_back(callee_id);
-                    } else {
-                        out.target_funcs.insert(callee_id);
-                        if let Some(owner_tid) = callee.resolved_owner
-                            && is_production_type(codebase, owner_tid, test_lang)
-                        {
-                            out.target_types.insert(owner_tid);
-                        }
+                    out.record_callee(codebase, callee_id, test_lang, &mut worklist);
+                } else if let Some(candidates) = func.ambiguous_callees.get(&idx)
+                    && !candidates.is_empty()
+                {
+                    for &callee_id in candidates {
+                        out.record_callee(codebase, callee_id, test_lang, &mut worklist);
                     }
                 } else if !call.is_assertion {
                     match (call.kind, call.receiver.as_ref()) {
@@ -225,8 +156,101 @@ impl ReachableTargets {
         out.numeric_literals.sort_unstable();
         out.numeric_literals.dedup();
         out.assertion_outcomes.sort();
-        out.assertion_outcomes.dedup();
         out
+    }
+
+    fn record_callee(
+        &mut self,
+        codebase: &Codebase,
+        callee_id: FuncId,
+        test_lang: LanguageId,
+        worklist: &mut VecDeque<FuncId>,
+    ) {
+        let callee = codebase.func(callee_id);
+        let callee_file = codebase.file(callee.file_id);
+        if callee_file.language != test_lang {
+            return;
+        }
+        if callee.decl.role.is_test_code() || callee_file.is_test_file() {
+            worklist.push_back(callee_id);
+        } else {
+            self.target_funcs.insert(callee_id);
+            if let Some(owner_tid) = callee.resolved_owner
+                && is_production_type(codebase, owner_tid, test_lang)
+            {
+                self.target_types.insert(owner_tid);
+            }
+        }
+    }
+
+    fn is_eligible_for_behavioral_signature(&self) -> bool {
+        !self.has_loop
+            && !self.assertion_outcomes.is_empty()
+            && (!self.target_funcs.is_empty() || !self.target_types.is_empty())
+    }
+
+    fn to_behavioral_signature(
+        &self,
+        numeric_sig: NumericSig,
+        string_sigs: BTreeSet<StringSig>,
+    ) -> BehavioralSignature {
+        BehavioralSignature {
+            target_funcs: self.target_funcs.clone(),
+            target_types: self.target_types.clone(),
+            unresolved_callees: self.unresolved_callees.clone(),
+            accessed_fields: self.accessed_fields.clone(),
+            domain_symbols: self.domain_symbols.clone(),
+            assertion_outcomes: self.assertion_outcomes.clone(),
+            boundary_profile: boundary_projection(&self.boundary_literals),
+            numeric_sig,
+            string_sigs,
+        }
+    }
+
+    /// Evaluates whether two AST-similar tests are behaviorally compatible (same SUT types/functions,
+    /// domain symbols, assertion outcome multisets, and string-shape profiles).
+    pub(super) fn is_behaviorally_compatible_with(
+        &self,
+        other: &Self,
+        codebase: &Codebase,
+        cfg: &SimilarityConfig,
+        left_lang: LanguageId,
+    ) -> bool {
+        if !self.target_types.is_empty()
+            && !other.target_types.is_empty()
+            && self.target_types != other.target_types
+        {
+            return false;
+        }
+        if !self.target_funcs.is_empty()
+            && !other.target_funcs.is_empty()
+            && self.target_funcs != other.target_funcs
+        {
+            return false;
+        }
+        if self.domain_symbols != other.domain_symbols {
+            return false;
+        }
+        if !self.assertion_outcomes.is_empty()
+            && !other.assertion_outcomes.is_empty()
+            && self.assertion_outcomes != other.assertion_outcomes
+        {
+            return false;
+        }
+        if !self.string_literals.is_empty() || !other.string_literals.is_empty() {
+            let mut pass = BehavioralOverlapPass::new(
+                codebase,
+                cfg.boundary_aware_tests,
+                cfg.behavioral_string_shape_max_len,
+                cfg.behavioral_sut_depth,
+            );
+            let left_sigs = pass.string_sigs_for(self, left_lang);
+            let right_sigs = pass.string_sigs_for(other, left_lang);
+            if left_sigs != right_sigs {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -417,39 +441,35 @@ impl<'a> BehavioralOverlapPass<'a> {
         }
     }
 
+    fn string_sigs_for(
+        &mut self,
+        targets: &ReachableTargets,
+        test_lang: LanguageId,
+    ) -> BTreeSet<StringSig> {
+        self.collect_sut_context(&targets.target_funcs, test_lang);
+        let ctx = SutStringContext::new(
+            self.string_shape_max_len,
+            &self.sut_strings,
+            &self.sut_thresholds,
+        );
+        targets
+            .string_literals
+            .iter()
+            .map(|s| ctx.classify(s, &targets.numeric_literals, &mut self.punct_buf))
+            .collect()
+    }
+
     fn build_signature(
         &mut self,
         targets: &ReachableTargets,
         test_lang: LanguageId,
     ) -> Option<BehavioralSignature> {
-        if targets.has_loop || targets.assertion_outcomes.is_empty() {
+        if !targets.is_eligible_for_behavioral_signature() {
             return None;
         }
-        if targets.target_funcs.is_empty() && targets.target_types.is_empty() {
-            return None;
-        }
-
-        self.collect_sut_context(&targets.target_funcs, test_lang);
-        let numeric_sig = self.compute_numeric_sig(targets);
-
-        let mut string_sigs = BTreeSet::new();
-        for s in &targets.string_literals {
-            string_sigs.insert(self.classify_string(s, &targets.numeric_literals));
-        }
-
-        let boundary_profile = boundary_projection(&targets.boundary_literals);
-
-        Some(BehavioralSignature {
-            target_funcs: targets.target_funcs.clone(),
-            target_types: targets.target_types.clone(),
-            unresolved_callees: targets.unresolved_callees.clone(),
-            accessed_fields: targets.accessed_fields.clone(),
-            domain_symbols: targets.domain_symbols.clone(),
-            assertion_outcomes: targets.assertion_outcomes.clone(),
-            boundary_profile,
-            numeric_sig,
-            string_sigs,
-        })
+        let string_sigs = self.string_sigs_for(targets, test_lang);
+        let numeric_sig = NumericSig::from_sequence(&targets.numeric_sequence, &self.sut_thresholds);
+        Some(targets.to_behavioral_signature(numeric_sig, string_sigs))
     }
 
     fn collect_sut_context(&mut self, root_targets: &BTreeSet<FuncId>, test_lang: LanguageId) {
@@ -474,90 +494,12 @@ impl<'a> BehavioralOverlapPass<'a> {
                 self.sut_strings.insert(s.as_str());
             }
             if depth < self.sut_depth {
-                for callee_id in target.resolved_callees.iter().flatten().copied() {
+                for callee_id in target.all_callee_ids() {
                     queue.push_back((callee_id, depth + 1));
                 }
             }
         }
         self.sut_thresholds.sort_unstable();
         self.sut_thresholds.dedup();
-    }
-
-    fn compute_numeric_sig(&self, targets: &ReachableTargets) -> NumericSig {
-        let zero = NumericValue::from_int(0);
-        if !self.sut_thresholds.is_empty() {
-            let mut buckets: Vec<(usize, bool, Ordering)> = targets
-                .numeric_sequence
-                .iter()
-                .map(|&n| {
-                    let pos = self.sut_thresholds.partition_point(|&t| t < n);
-                    let exact = self.sut_thresholds.get(pos) == Some(&n);
-                    (pos, exact, n.cmp(&zero))
-                })
-                .collect();
-            buckets.dedup();
-            return NumericSig::Thresholds(buckets);
-        }
-        if targets.numeric_sequence.is_empty() {
-            return NumericSig::Empty;
-        }
-        let mut sorted = targets.numeric_sequence.clone();
-        sorted.sort_unstable();
-        sorted.dedup();
-        let ranks = targets
-            .numeric_sequence
-            .iter()
-            .map(|n| (sorted.partition_point(|t| t < n), n.cmp(&zero)))
-            .collect();
-        NumericSig::RankOrder(ranks)
-    }
-
-    fn classify_string(&mut self, value: &str, test_numerics: &[NumericValue]) -> StringSig {
-        let char_len = value.chars().count();
-        if char_len > self.string_shape_max_len
-            || value.contains('\n')
-            || self.sut_strings.contains(value)
-        {
-            return StringSig::Exact(value.to_string());
-        }
-        let mut classes = CharClassFlags::default();
-        self.punct_buf.clear();
-        for ch in value.chars() {
-            classes.observe(ch);
-            if !ch.is_alphanumeric() {
-                self.punct_buf.push(ch);
-            }
-        }
-        self.punct_buf.sort_unstable();
-        self.punct_buf.dedup();
-        let len_class = match char_len {
-            0 => StringLenClass::Empty,
-            1 => StringLenClass::Single,
-            _ => StringLenClass::Many,
-        };
-        let len_nv = NumericValue::from_int(i128::try_from(char_len).unwrap_or(i128::MAX));
-        let len_bucket = if self.sut_thresholds.is_empty() {
-            None
-        } else {
-            let pos = self.sut_thresholds.partition_point(|&t| t < len_nv);
-            let exact = self.sut_thresholds.get(pos) == Some(&len_nv);
-            Some((pos, exact))
-        };
-        let mut len_rel_numerics = 0u8;
-        for &n in test_numerics {
-            let bit = match len_nv.cmp(&n) {
-                Ordering::Less => OrderingBit::Less as u8,
-                Ordering::Equal => OrderingBit::Equal as u8,
-                Ordering::Greater => OrderingBit::Greater as u8,
-            };
-            len_rel_numerics |= bit;
-        }
-        StringSig::PunctShape {
-            classes,
-            len_class,
-            len_bucket,
-            len_rel_numerics,
-            punct: self.punct_buf.iter().copied().collect(),
-        }
     }
 }

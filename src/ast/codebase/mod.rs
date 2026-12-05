@@ -1,4 +1,5 @@
 mod bind;
+mod call_layer;
 mod call_resolve;
 mod model;
 mod module_graph;
@@ -33,6 +34,7 @@ pub struct Codebase {
     file_visibility_bypass_modules: Vec<Vec<ModulePath>>,
     is_binary_only_package: bool,
     interface_impls: Vec<ResolvedInterfaceImpl>,
+    interfaces_by_type: HashMap<TypeId, Vec<TypeId>>,
     module_graph: ModuleGraph,
     public_surface: PublicSurface,
 }
@@ -67,6 +69,15 @@ impl Codebase {
         self::bind::attach_type_bases(&files, &mut types);
         let binder = FunctionBinder::new(&files, &types);
         let interface_impls = binder.resolve_interface_impls(&files, &types);
+        let mut interfaces_by_type: HashMap<TypeId, Vec<TypeId>> = HashMap::new();
+        for imp in &interface_impls {
+            if let (Some(target_id), Some(iface_id)) = (imp.target_id, imp.interface_id) {
+                interfaces_by_type
+                    .entry(target_id)
+                    .or_default()
+                    .push(iface_id);
+            }
+        }
         let mut functions = Vec::new();
 
         for (file_idx, file) in files.iter().enumerate() {
@@ -120,6 +131,7 @@ impl Codebase {
             file_visibility_bypass_modules,
             is_binary_only_package,
             interface_impls,
+            interfaces_by_type,
             module_graph,
             public_surface,
         }
@@ -200,8 +212,20 @@ impl Codebase {
         let ty = &self.types[type_id.0];
         self.inherent_methods_for(type_id)
             .into_iter()
-            .filter(|f| f.module_path != ty.module_path)
+            .filter(|f| {
+                !f.decl.role.is_test_code()
+                    && !self.file(f.file_id).is_test_file()
+                    && f.decl.conditional_guard != crate::ast::item::ConditionalGuard::FeatureOrPlatform
+                    && f.decl.extension_constrained_types.is_empty()
+                    && f.module_path != ty.module_path
+            })
             .collect()
+    }
+
+    /// Returns whether `candidate` directly or transitively conforms to or inherits from `target`.
+    #[must_use]
+    pub fn type_conforms_to(&self, candidate: TypeId, target: TypeId) -> bool {
+        self::queries::type_conforms_to(&self.types, &self.interfaces_by_type, candidate, target)
     }
 
     /// Return `true` when `file_id` imports `target_module` via a visibility-bypassing import
@@ -274,8 +298,8 @@ mod tests {
         CallKind, CallReceiver, CallSite, ConditionalGuard, ExportBinding, ExportDecl,
         ExportOrigin, FieldAccess, FieldDecl, FunctionAbi, FunctionBehaviorFacts,
         FunctionCouplingFacts, FunctionDecl, FunctionRole, ImportDecl, ImportKind, ImportOrigin,
-        ImportTargetScope, ParamAccess, ParamDecl, SubclassPolicy, TypeDecl, TypeKind, TypeRef,
-        Visibility,
+        ImportTargetScope, MemberKind, ParamAccess, ParamDecl, SubclassPolicy, TypeDecl, TypeKind,
+        TypeRef, TypeShape, Visibility,
     };
     use crate::ast::similarity::NormalizedTree;
     use crate::lang::rust::rust_language_spec;
@@ -324,6 +348,9 @@ mod tests {
             explicit_visibility: false,
             export_binding: ExportBinding::Standard,
             is_lifecycle: false,
+            member_kind: MemberKind::Regular,
+            extension_constrained_types: Vec::new(),
+            test_container: None,
             abi: FunctionAbi::Native,
             role,
             conditional_guard: ConditionalGuard::None,
@@ -353,6 +380,7 @@ mod tests {
             export_binding: ExportBinding::Standard,
             has_implicit_field_readers: false,
             is_immutable_record: false,
+            shape: TypeShape::Standard,
             subclass_policy: SubclassPolicy::Closed,
             base_types: Vec::new(),
             fields,
@@ -408,11 +436,11 @@ mod tests {
             Span::new("src/pricing.rs", 4, 1, 6, 2),
         );
         helper.visibility = Visibility::Public;
-        helper.params.push(ParamDecl {
-            name: "order".into(),
-            type_name: Some(TypeRef::Named("Ord".into())),
-            access: ParamAccess::MutableRef,
-        });
+        helper.params.push(ParamDecl::positional(
+            "order".into(),
+            Some(TypeRef::Named("Ord".into())),
+            ParamAccess::MutableRef,
+        ));
         helper.field_accesses.push(FieldAccess {
             receiver_param: "order".into(),
             receiver_type: None,
@@ -467,6 +495,7 @@ mod tests {
             callee: "new".to_string(),
             receiver: Some(CallReceiver::Named("Beta".to_string())),
             arg_receivers: Vec::new(),
+            args: None,
             is_assertion: false,
             span: Span::new("src/b.rs", 5, 5, 5, 16),
         });
@@ -532,6 +561,7 @@ mod tests {
                 callee: callee.into(),
                 receiver: None,
                 arg_receivers: vec![],
+                args: None,
                 is_assertion: false,
                 span: sp.clone(),
             });

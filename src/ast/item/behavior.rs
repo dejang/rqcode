@@ -248,7 +248,6 @@ impl FunctionBehaviorFacts {
         self.numeric_literals.sort_unstable();
         self.numeric_literals.dedup();
         self.assertion_outcomes.sort();
-        self.assertion_outcomes.dedup();
         self.domain_symbols.sort_unstable();
         self.domain_symbols.dedup();
     }

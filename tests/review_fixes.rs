@@ -1,7 +1,8 @@
 use rqcode::ast::codebase::Codebase;
 use rqcode::ast::item::{
     ConditionalGuard, ExportBinding, ExportOrigin, FieldDecl, FieldInit, FunctionAbi,
-    FunctionCouplingFacts, FunctionDecl, FunctionRole, SubclassPolicy, TypeDecl, TypeKind, TypeRef,
+    FunctionCouplingFacts, FunctionDecl, FunctionRole, MemberKind, SubclassPolicy, TypeDecl,
+    TypeKind, TypeRef, TypeShape,
     Visibility,
 };
 use rqcode::ast::similarity::NormalizedTree;
@@ -54,6 +55,7 @@ fn non_rust_language_uses_generic_field_init_noun_in_test_coupling() {
             export_binding: ExportBinding::Standard,
             has_implicit_field_readers: false,
             is_immutable_record: false,
+            shape: TypeShape::Standard,
             subclass_policy: SubclassPolicy::Closed,
             base_types: Vec::new(),
             fields: vec![FieldDecl {
@@ -79,6 +81,9 @@ fn non_rust_language_uses_generic_field_init_noun_in_test_coupling() {
             explicit_visibility: false,
             export_binding: ExportBinding::Standard,
             is_lifecycle: false,
+            member_kind: MemberKind::Regular,
+            extension_constrained_types: Vec::new(),
+            test_container: None,
             abi: FunctionAbi::Native,
             role: FunctionRole::Test,
             conditional_guard: ConditionalGuard::None,

@@ -154,8 +154,10 @@ impl<'a> TypeResolver<'a> {
         if cleaned.is_empty() {
             return None;
         }
-        if let Some(qualified) = QualifiedPath::parse(cleaned) {
-            return self.resolve_qualified(ctx, qualified);
+        if let Some(qualified) = QualifiedPath::parse(cleaned)
+            && let Some(tid) = self.resolve_qualified(ctx, qualified)
+        {
+            return Some(tid);
         }
         let file = &self.files[ctx.file_id.0];
         let key = (ctx.file_id, ctx.module_path, cleaned);

@@ -1,7 +1,6 @@
 use super::SwiftNode;
 use crate::ast::item::{
-    ExportDecl, ExportOrigin, ImportDecl, ImportKind, ImportTargetScope, ParamAccess, ParamDecl,
-    TypeRef, Visibility,
+    ExportDecl, ExportOrigin, ImportDecl, ImportKind, ImportTargetScope, TypeRef, Visibility,
 };
 use crate::ast::{ModulePath, SyntaxTree};
 use crate::lang::common;
@@ -292,41 +291,6 @@ pub(super) fn inherits_any(node: &SwiftNode<'_>, targets: &[String]) -> bool {
         })
 }
 
-pub(super) fn extract_parameters(
-    func_node: &SwiftNode<'_>,
-    transparent_wrappers: &[String],
-) -> Vec<ParamDecl> {
-    func_node
-        .children()
-        .filter(|child| child.kind() == "parameter")
-        .filter_map(|param| {
-            let name = param.field("name")?.text().into_owned();
-            let type_name = param
-                .field("type")
-                .and_then(|t| extract_type_ref(&t, transparent_wrappers));
-            let access = param
-                .children()
-                .filter(|c| c.kind() == "parameter_modifiers")
-                .find_map(|mods| {
-                    mods.children()
-                        .filter(|m| m.kind() == "parameter_modifier")
-                        .find_map(|m| match m.text().trim() {
-                            "inout" => Some(ParamAccess::MutableRef),
-                            "borrowing" => Some(ParamAccess::SharedRef),
-                            "consuming" => Some(ParamAccess::Owned),
-                            _ => None,
-                        })
-                })
-                .unwrap_or(ParamAccess::Owned);
-            Some(ParamDecl {
-                name,
-                type_name,
-                access,
-            })
-        })
-        .collect()
-}
-
 /// Extract a parameter/property/return [`TypeRef`], unwrapping optional/array/configured
 /// transparent container wrappers so e.g. `Array<Order>` or `Order?` resolves to `Order`.
 pub(super) fn extract_type_ref(
@@ -411,16 +375,22 @@ pub(super) fn extract_nominal_type_ref(node: &SwiftNode<'_>) -> Option<TypeRef> 
             other => Some(TypeRef::Named(other.to_string())),
         },
         "user_type" => {
-            let segments: Vec<String> = node
-                .children()
-                .filter(|c| c.kind() == "type_identifier")
-                .map(|c| c.text().into_owned())
-                .collect();
-            let last_seg = segments.last()?;
-            if segments.len() == 1 && last_seg == "Self" {
+            let mut joined = String::new();
+            let mut count = 0usize;
+            for c in node.children().filter(|c| c.kind() == "type_identifier") {
+                if count > 0 {
+                    joined.push_str("::");
+                }
+                joined.push_str(c.text().as_ref());
+                count += 1;
+            }
+            if count == 0 {
+                return None;
+            }
+            if count == 1 && joined == "Self" {
                 return Some(TypeRef::SelfType);
             }
-            Some(TypeRef::Named(segments.join("::")))
+            Some(TypeRef::Named(joined))
         }
         "tuple_type" | "tuple_type_item" => {
             let mut named = node
@@ -442,6 +412,41 @@ pub(super) fn extract_extension_target_name(node: &SwiftNode<'_>) -> Option<Stri
         TypeRef::SelfType => None,
         TypeRef::Named(name) => Some(name),
     }
+}
+
+/// Extract concrete RHS types from `where ... == ConcreteType` constraints on a Swift extension.
+pub(super) fn extract_extension_constrained_types(node: &SwiftNode<'_>) -> Vec<TypeRef> {
+    let mut out = Vec::new();
+    for child in node.children() {
+        if child.kind() != "type_constraints" && child.kind() != "type_constraint" {
+            continue;
+        }
+        let mut stack = vec![child];
+        while let Some(cur) = stack.pop() {
+            if cur.kind() == "equality_constraint" {
+                let mut seen_eq = false;
+                for part in cur.children() {
+                    if !part.is_named() && part.text().trim() == "==" {
+                        seen_eq = true;
+                        continue;
+                    }
+                    if seen_eq
+                        && part.is_named()
+                        && !common::is_comment_kind(part.kind().as_ref())
+                        && let Some(ty) = extract_nominal_type_ref(&part)
+                    {
+                        out.push(ty);
+                        break;
+                    }
+                }
+            } else {
+                for sub in cur.children() {
+                    stack.push(sub);
+                }
+            }
+        }
+    }
+    out
 }
 
 pub(super) fn parse_import_declaration(

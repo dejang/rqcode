@@ -1,10 +1,13 @@
 mod behavior;
+mod calls;
 mod coupling;
 mod imports;
+mod overload;
 
 pub use self::behavior::{
     AssertionOutcome, BoundaryClass, FiniteFloat, FunctionBehaviorFacts, NumericValue,
 };
+pub use self::calls::{CallKind, CallReceiver, CallSite, LocalBinding};
 pub use self::coupling::{
     AssertionSummary, EncapsulationEscape, FunctionCouplingFacts, ModuleMock, ReprAssertion,
     SpySite, TestHookSite,
@@ -12,6 +15,7 @@ pub use self::coupling::{
 pub use self::imports::{
     ExportDecl, ExportOrigin, ImportDecl, ImportKind, ImportOrigin, ImportTargetScope, ModuleDecl,
 };
+pub use self::overload::{CallArg, filter_overload_candidates, params_match_call_args};
 
 use crate::ast::ModulePath;
 use crate::ast::similarity::NormalizedTree;
@@ -95,6 +99,8 @@ pub enum ConditionalGuard {
     None,
     /// Declaration is gated behind a debug/non-release conditional compilation block.
     DebugOnly,
+    /// Declaration is gated behind a platform, OS, compiler, or optional feature/module check.
+    FeatureOrPlatform,
 }
 
 /// Whether a nominal class type is explicitly designed for external subclassing.
@@ -113,6 +119,26 @@ pub enum InterfaceImplRole {
     Normal,
     /// Explicit custom debug/internal representation formatting implementation.
     CustomDebugRepr,
+}
+
+/// Instantiability shape of a nominal type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum TypeShape {
+    #[default]
+    Standard,
+    /// Uninhabited namespace container (e.g., caseless enum with zero variants and zero fields).
+    UninhabitedNamespace,
+}
+
+/// Specialized kind of a type member declaration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum MemberKind {
+    #[default]
+    Regular,
+    /// Computed property / getter or setter accessor invoked via member-access syntax.
+    PropertyAccessor,
+    /// Language-required static operator method (e.g. Swift `static func -`).
+    StaticOperator,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,6 +165,7 @@ pub struct TypeDecl {
     /// Whether this nominal record type has >= 1 declared instance field and every declared
     /// instance field is immutable/read-only (orthogonal to `has_implicit_field_readers`).
     pub is_immutable_record: bool,
+    pub shape: TypeShape,
     pub subclass_policy: SubclassPolicy,
     pub base_types: Vec<TypeRef>,
     pub fields: Vec<FieldDecl>,
@@ -181,8 +208,31 @@ pub struct InterfaceImpl {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParamDecl {
     pub name: String,
+    pub label: Option<String>,
     pub type_name: Option<TypeRef>,
     pub access: ParamAccess,
+    pub has_default: bool,
+    pub is_variadic: bool,
+    pub is_callable: bool,
+}
+
+impl ParamDecl {
+    #[must_use]
+    pub const fn positional(
+        name: String,
+        type_name: Option<TypeRef>,
+        access: ParamAccess,
+    ) -> Self {
+        Self {
+            name,
+            label: None,
+            type_name,
+            access,
+            has_default: false,
+            is_variadic: false,
+            is_callable: false,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,140 +244,6 @@ pub struct FieldAccess {
     pub is_read: bool,
     pub is_write: bool,
     pub span: Span,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum CallKind {
-    Free,
-    Method,
-    Scoped,
-    /// Call explicitly targeting a free function in the caller's logical module (e.g., Rust `super::f()` in `mod tests`).
-    SameModule,
-}
-
-/// Receiver of a call expression in the language-agnostic IR.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CallReceiver {
-    /// Current instance receiver (e.g., Rust `self.m()`, JS/TS/Java `this.m()`).
-    SelfInstance,
-    /// Enclosing owner type (e.g., Rust `Self::f()`, Python `cls.f()`).
-    SelfType,
-    /// Named local variable, parameter, module, or type (`order.total()`, `Order::new()`).
-    Named(String),
-    /// Frontend-resolved canonical module path (e.g., TS namespace import or dynamic `import()`).
-    Module(ModulePath),
-    /// Flattened, non-empty field-access chain rooted at `base` (construct via [`Self::field_path`]).
-    FieldPath {
-        base: Box<Self>,
-        fields: Vec<String>,
-    },
-    /// Return value of an intermediate call expression in a fluent chain
-    /// (e.g., `Builder::new().with_x().run()`, `new Builder().withX().verify()`).
-    CallResult {
-        receiver: Option<Box<Self>>,
-        callee: String,
-        kind: CallKind,
-    },
-}
-
-impl CallReceiver {
-    /// Construct a flattened field-access path receiver; returns `base` unchanged when `fields` is empty.
-    #[must_use]
-    pub fn field_path(base: Self, fields: Vec<String>) -> Self {
-        if fields.is_empty() {
-            return base;
-        }
-        match base {
-            Self::FieldPath {
-                base: inner_base,
-                fields: mut inner_fields,
-            } => {
-                inner_fields.extend(fields);
-                Self::FieldPath {
-                    base: inner_base,
-                    fields: inner_fields,
-                }
-            }
-            other => Self::FieldPath {
-                base: Box::new(other),
-                fields,
-            },
-        }
-    }
-
-    /// Construct a call-result receiver representing an intermediate call in a chain.
-    #[must_use]
-    pub fn call_result(receiver: Option<Self>, callee: String, kind: CallKind) -> Self {
-        Self::CallResult {
-            receiver: receiver.map(Box::new),
-            callee,
-            kind,
-        }
-    }
-
-    /// Returns the root named identifier or path if this receiver is rooted at [`Self::Named`].
-    #[must_use]
-    pub fn root_named(&self) -> Option<&str> {
-        match self {
-            Self::Named(name) => Some(name.as_str()),
-            Self::FieldPath { base, .. } => base.root_named(),
-            Self::CallResult { receiver, .. } => receiver.as_deref().and_then(Self::root_named),
-            Self::SelfInstance | Self::SelfType | Self::Module(_) => None,
-        }
-    }
-
-    /// Whether this receiver is rooted at `self` or `Self` (directly or via owned fields).
-    #[must_use]
-    pub fn is_self_rooted(&self) -> bool {
-        match self {
-            Self::SelfInstance | Self::SelfType => true,
-            Self::FieldPath { base, .. } => base.is_self_rooted(),
-            Self::CallResult { .. } | Self::Named(_) | Self::Module(_) => false,
-        }
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CallSite {
-    pub kind: CallKind,
-    pub callee: String,
-    pub receiver: Option<CallReceiver>,
-    pub arg_receivers: Vec<Option<CallReceiver>>,
-    pub is_assertion: bool,
-    pub span: Span,
-}
-
-impl CallSite {
-    /// Whether this call targets the enclosing owner type or current instance.
-    #[must_use]
-    pub const fn targets_self_owner(&self) -> bool {
-        matches!(
-            self.receiver,
-            Some(CallReceiver::SelfInstance | CallReceiver::SelfType)
-        )
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LocalBinding {
-    pub name: String,
-    pub type_name: Option<TypeRef>,
-    pub init_receiver: Option<CallReceiver>,
-    pub init_callee: Option<String>,
-    pub init_call_kind: Option<CallKind>,
-}
-
-impl LocalBinding {
-    #[must_use]
-    pub const fn typed(name: String, type_name: Option<TypeRef>) -> Self {
-        Self {
-            name,
-            type_name,
-            init_receiver: None,
-            init_callee: None,
-            init_call_kind: None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -389,6 +305,11 @@ pub struct FunctionDecl {
     pub export_binding: ExportBinding,
     /// Language-defined lifecycle hook (e.g., TypeScript `constructor`, Swift `init`/`deinit`).
     pub is_lifecycle: bool,
+    pub member_kind: MemberKind,
+    /// Concrete types bound by an enclosing constrained extension (e.g. `where Self == Concrete` or `where T == Concrete`).
+    pub extension_constrained_types: Vec<TypeRef>,
+    /// Enclosing test suite/container name when this function is declared inside one (e.g., `@Suite`, `XCTestCase`).
+    pub test_container: Option<String>,
     pub abi: FunctionAbi,
     pub role: FunctionRole,
     pub conditional_guard: ConditionalGuard,
@@ -433,6 +354,24 @@ impl FunctionDecl {
     #[must_use]
     pub const fn with_conditional_guard(mut self, guard: ConditionalGuard) -> Self {
         self.conditional_guard = guard;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_member_kind(mut self, member_kind: MemberKind) -> Self {
+        self.member_kind = member_kind;
+        self
+    }
+
+    #[must_use]
+    pub fn with_extension_constrained_types(mut self, types: Vec<TypeRef>) -> Self {
+        self.extension_constrained_types = types;
+        self
+    }
+
+    #[must_use]
+    pub fn with_test_container(mut self, container: String) -> Self {
+        self.test_container = Some(container);
         self
     }
 
@@ -549,6 +488,7 @@ mod tests {
             export_binding: ExportBinding::Standard,
             has_implicit_field_readers: false,
             is_immutable_record: false,
+            shape: TypeShape::Standard,
             subclass_policy: SubclassPolicy::Closed,
             base_types: Vec::new(),
             fields: vec![

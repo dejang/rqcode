@@ -1,7 +1,7 @@
 use crate::ast::item::{
     CallKind, CallReceiver, CallSite, ConditionalGuard, ExportBinding, FieldAccess, FieldInit,
     FunctionAbi, FunctionBehaviorFacts, FunctionCouplingFacts, FunctionDecl, FunctionRole,
-    LocalBinding, NumericValue, ParamAccess, ParamDecl, TypeRef, Visibility,
+    LocalBinding, MemberKind, NumericValue, ParamAccess, ParamDecl, TypeRef, Visibility,
 };
 use crate::ast::similarity::NormalizedTree;
 use crate::ast::{LanguageSpec, SyntaxTree};
@@ -307,6 +307,9 @@ impl ExtractedBody {
             explicit_visibility: header.explicit_visibility,
             export_binding: header.export_binding,
             is_lifecycle: header.is_lifecycle,
+            member_kind: MemberKind::Regular,
+            extension_constrained_types: Vec::new(),
+            test_container: None,
             abi: FunctionAbi::Native,
             role: header.role,
             conditional_guard: ConditionalGuard::None,
@@ -455,9 +458,16 @@ impl BodyAccumulator {
             callee,
             receiver: Some(receiver),
             arg_receivers,
+            args: None,
             is_assertion: false,
             span,
         });
+    }
+
+    pub(crate) fn set_last_call_args(&mut self, args: Option<Vec<crate::ast::item::CallArg>>) {
+        if let Some(last) = self.out.calls.last_mut() {
+            last.args = args;
+        }
     }
 
     pub(crate) fn extend_macro_data(&mut self, fragment: MacroBodyFragment) {

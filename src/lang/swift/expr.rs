@@ -126,6 +126,7 @@ impl<'b> SwiftBodyContext<'b> {
         if let Some(ty) = syntax::shorthand_collection_type(callee_kind.as_ref()) {
             return ExprOrigin::of_type(Some(TypeRef::Named(String::from(ty))));
         }
+        let call_args = super::args::extract_call_args(node);
         match callee_kind.as_ref() {
             "simple_identifier" => {
                 let name = callee.text().into_owned();
@@ -135,8 +136,9 @@ impl<'b> SwiftBodyContext<'b> {
                     ExprOrigin::of_type(Some(TypeRef::Named(name)))
                 } else if let Some(recv) = self.implicit_self_call_receiver(shadowed, &name) {
                     ExprOrigin::of_call(Some(recv), name, CallKind::Method)
+                        .with_call_args(call_args)
                 } else {
-                    ExprOrigin::of_call(None, name, CallKind::Free)
+                    ExprOrigin::of_call(None, name, CallKind::Free).with_call_args(call_args)
                 }
             }
             "navigation_expression" => {
@@ -152,7 +154,8 @@ impl<'b> SwiftBodyContext<'b> {
                         Some(CallReceiver::SelfInstance),
                         member,
                         CallKind::Method,
-                    ),
+                    )
+                    .with_call_args(call_args),
                     "simple_identifier" => {
                         let target_text = target.text();
                         if target_text == "Self" {
@@ -167,6 +170,7 @@ impl<'b> SwiftBodyContext<'b> {
                         } else {
                             let recv = self.named_call_receiver(shadowed, target_text.into_owned());
                             ExprOrigin::of_call(Some(recv), member, CallKind::Method)
+                                .with_call_args(call_args)
                         }
                     }
                     "navigation_expression" => extract_qualified_type_path(&target).map_or_else(
@@ -185,6 +189,7 @@ impl<'b> SwiftBodyContext<'b> {
                         .into_call_receiver()
                         .map_or_else(ExprOrigin::default, |recv| {
                             ExprOrigin::of_call(Some(recv), member, CallKind::Method)
+                                .with_call_args(call_args)
                         }),
                 }
             }

@@ -1,4 +1,4 @@
-use super::call_resolve::FuncIndex;
+use super::call_resolve::{CallTargetQuery, FuncIndex};
 use super::model::{
     FileId, FuncId, IndexedFunc, IndexedType, ResolvedFieldInit, ResolvedInterfaceImpl,
     ResolvedParam, TypeId,
@@ -184,6 +184,7 @@ impl<'a> FunctionBinder<'a> {
             resolved_local_types,
             resolved_call_receivers: Vec::new(),
             resolved_callees: Vec::new(),
+            ambiguous_callees: HashMap::new(),
             resolved_field_accesses: Vec::new(),
             resolved_field_inits,
             resolved_escape_targets: Vec::new(),
@@ -271,16 +272,17 @@ impl<'a> FunctionBinder<'a> {
                     }
                     (_, Some(recv)) => self.resolve_receiver_for_func(func, recv, call_ctx, 0),
                 };
-                let inferred = call_ctx
-                    .func_index
-                    .resolve_call_target(
-                        func,
+                let inferred = call_ctx.func_index.resolve_call_return_type(
+                    &CallTargetQuery {
+                        caller: func,
                         owner_tid,
-                        binding.init_receiver.as_ref(),
-                        init_callee,
-                        binding.init_call_kind,
-                    )
-                    .and_then(|fid| call_ctx.ret_types[fid.0]);
+                        receiver: binding.init_receiver.as_ref(),
+                        target_name: init_callee,
+                        call_kind: binding.init_call_kind,
+                        call_args: binding.init_args.as_deref(),
+                    },
+                    call_ctx.ret_types,
+                );
                 if let Some(tid) = inferred {
                     func.resolved_local_types.insert(binding.name.clone(), tid);
                     changed = true;
@@ -518,6 +520,7 @@ impl<'a> FunctionBinder<'a> {
                 receiver,
                 callee,
                 kind,
+                args,
             } => {
                 let owner_tid = match (*kind, receiver.as_deref()) {
                     (_, None) => None,
@@ -528,10 +531,17 @@ impl<'a> FunctionBinder<'a> {
                         self.resolve_receiver_for_func(func, inner, call_ctx, depth + 1)
                     }
                 };
-                call_ctx
-                    .func_index
-                    .resolve_call_target(func, owner_tid, receiver.as_deref(), callee, Some(*kind))
-                    .and_then(|fid| call_ctx.ret_types[fid.0])
+                call_ctx.func_index.resolve_call_return_type(
+                    &CallTargetQuery {
+                        caller: func,
+                        owner_tid,
+                        receiver: receiver.as_deref(),
+                        target_name: callee,
+                        call_kind: Some(*kind),
+                        call_args: args.as_deref(),
+                    },
+                    call_ctx.ret_types,
+                )
             }
         }
     }
