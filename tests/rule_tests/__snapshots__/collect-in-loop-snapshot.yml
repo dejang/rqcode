@@ -1,5 +1,18 @@
 id: collect-in-loop
 snapshots:
+  "#[doc = \"see crate::test for details\"]\nstruct S;\n\nfn probe(chunks: &[Chunk]) {\n    for chunk in chunks {\n        let _rows: Vec<Row> = chunk.rows.iter().copied().collect();\n    }\n}\n":
+    labels:
+    - source: chunk.rows.iter().copied().collect()
+      style: primary
+      start: 135
+      end: 171
+    - source: |-
+        for chunk in chunks {
+                let _rows: Vec<Row> = chunk.rows.iter().copied().collect();
+            }
+      style: secondary
+      start: 83
+      end: 178
   "fn probe(chunks: &[Chunk]) {\n    for chunk in chunks {\n        let _rows = chunk.rows.iter().copied().collect::<Vec<_>>();\n    }\n}\n":
     labels:
     - source: chunk.rows.iter().copied().collect::<Vec<_>>()
@@ -32,6 +45,16 @@ snapshots:
       style: primary
       start: 63
       end: 89
+    - source: |-
+        for chunk in chunks {
+                let mut rows = Vec::new();
+                for row in &chunk.rows {
+                    rows.push(*row);
+                }
+            }
+      style: secondary
+      start: 33
+      end: 167
     - source: rows
       style: secondary
       start: 71
@@ -54,22 +77,19 @@ snapshots:
       style: secondary
       start: 53
       end: 167
-    - source: |-
-        for chunk in chunks {
-                let mut rows = Vec::new();
-                for row in &chunk.rows {
-                    rows.push(*row);
-                }
-            }
-      style: secondary
-      start: 33
-      end: 167
   "fn without_held_out(accepted: &[usize], held_out: usize) -> Vec<usize> {\n    accepted.iter().copied().filter(|&row| row != held_out).collect()\n}\n\nfn probe(accepted: &[usize]) {\n    for &held_out in accepted {\n        let _remaining = without_held_out(accepted, held_out);\n    }\n}\n":
     labels:
     - source: without_held_out(accepted, held_out)
       style: primary
       start: 234
       end: 270
+    - source: |-
+        for &held_out in accepted {
+                let _remaining = without_held_out(accepted, held_out);
+            }
+      style: secondary
+      start: 181
+      end: 277
     - source: without_held_out
       style: secondary
       start: 234
@@ -106,10 +126,3 @@ snapshots:
       style: secondary
       start: 0
       end: 280
-    - source: |-
-        for &held_out in accepted {
-                let _remaining = without_held_out(accepted, held_out);
-            }
-      style: secondary
-      start: 181
-      end: 277

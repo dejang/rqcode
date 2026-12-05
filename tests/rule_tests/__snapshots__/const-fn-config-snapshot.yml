@@ -51,10 +51,7 @@ snapshots:
       style: secondary
       start: 32
       end: 49
-    - source: |-
-        {
-            "/music/seed.wav"
-        }
+    - source: "\"/music/seed.wav\""
       style: secondary
-      start: 26
-      end: 51
+      start: 32
+      end: 49

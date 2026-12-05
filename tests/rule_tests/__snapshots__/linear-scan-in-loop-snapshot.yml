@@ -1,11 +1,84 @@
 id: linear-scan-in-loop
 snapshots:
+  "#[doc = \"see crate::test for details\"]\nstruct S;\n\nfn manual_scan_break(rows: &[Row], others: &[Row]) -> bool {\n    let mut found = false;\n    for row in rows {\n        for other in others {\n            if other.id == row.id {\n                found = true;\n                break;\n            }\n        }\n    }\n    found\n}\n":
+    labels:
+    - source: |-
+        for other in others {
+                    if other.id == row.id {
+                        found = true;
+                        break;
+                    }
+                }
+      style: primary
+      start: 168
+      end: 302
+    - source: |-
+        for row in rows {
+                for other in others {
+                    if other.id == row.id {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+      style: secondary
+      start: 142
+      end: 308
+    - source: other.id == row.id
+      style: secondary
+      start: 205
+      end: 223
+    - source: break
+      style: secondary
+      start: 272
+      end: 277
+    - source: |-
+        if other.id == row.id {
+                        found = true;
+                        break;
+                    }
+      style: secondary
+      start: 202
+      end: 292
+    - source: |-
+        {
+                    if other.id == row.id {
+                        found = true;
+                        break;
+                    }
+                }
+      style: secondary
+      start: 188
+      end: 302
+  "fn bypass_local_alias_to_outer(rows: &[Row], others: &[Row]) -> bool {\n    for row in rows {\n        let target = &others;\n        if target.iter().any(|o| o.id == row.id) {\n            return true;\n        }\n    }\n    false\n}\n":
+    labels:
+    - source: target.iter().any(|o| o.id == row.id)
+      style: primary
+      start: 134
+      end: 171
+    - source: |-
+        for row in rows {
+                let target = &others;
+                if target.iter().any(|o| o.id == row.id) {
+                    return true;
+                }
+            }
+      style: secondary
+      start: 75
+      end: 214
   "fn feature_dimension(names: &[String], target: &str) -> Option<usize> {\n    names.iter().position(|name| name == target)\n}\n\nfn resolve(names: &[String], queries: &[&str]) {\n    for query in queries {\n        let _ = feature_dimension(names, query);\n    }\n}\n":
     labels:
     - source: feature_dimension(names, query)
       style: primary
       start: 216
       end: 247
+    - source: |-
+        for query in queries {
+                let _ = feature_dimension(names, query);
+            }
+      style: secondary
+      start: 177
+      end: 254
     - source: feature_dimension
       style: secondary
       start: 216
@@ -42,13 +115,302 @@ snapshots:
       style: secondary
       start: 0
       end: 257
+  "fn filtered_count(rows: &[Row], others: &[Row]) -> usize {\n    let mut total = 0;\n    for row in rows {\n        let n = others.iter().filter(|o| o.id == row.id).count();\n        total += n;\n    }\n    total\n}\n":
+    labels:
+    - source: others.iter().filter(|o| o.id == row.id)
+      style: primary
+      start: 120
+      end: 160
     - source: |-
-        for query in queries {
-                let _ = feature_dimension(names, query);
+        for row in rows {
+                let n = others.iter().filter(|o| o.id == row.id).count();
+                total += n;
             }
       style: secondary
-      start: 177
-      end: 254
+      start: 86
+      end: 195
+  "fn filtered_for_loop(rows: &[Row], others: &[Row]) -> usize {\n    let mut hits = 0;\n    for row in rows {\n        for other in others.iter().filter(|o| o.id == row.id) {\n            hits += other.weight;\n        }\n    }\n    hits\n}\n":
+    labels:
+    - source: others.iter().filter(|o| o.id == row.id)
+      style: primary
+      start: 127
+      end: 167
+    - source: |-
+        for row in rows {
+                for other in others.iter().filter(|o| o.id == row.id) {
+                    hits += other.weight;
+                }
+            }
+      style: secondary
+      start: 88
+      end: 219
+  "fn filtered_into_iter_next(rows: &[Row], others: Vec<Row>) {\n    for row in rows {\n        let _hit = others.clone().into_iter().filter(|o| o.id == row.id).next();\n    }\n}\n":
+    labels:
+    - source: others.clone().into_iter().filter(|o| o.id == row.id)
+      style: primary
+      start: 102
+      end: 155
+    - source: |-
+        for row in rows {
+                let _hit = others.clone().into_iter().filter(|o| o.id == row.id).next();
+            }
+      style: secondary
+      start: 65
+      end: 169
+  "fn loop_let_bound_filter(mut iter: std::slice::Iter<'_, Row>, others: &[Row]) -> usize {\n    let mut hits = 0;\n    loop {\n        let Some(row) = iter.next() else {\n            break;\n        };\n        for other in others.iter().filter(|o| o.id == row.id) {\n            hits += other.weight;\n        }\n    }\n    hits\n}\n":
+    labels:
+    - source: others.iter().filter(|o| o.id == row.id)
+      style: primary
+      start: 216
+      end: 256
+    - source: |-
+        loop {
+                let Some(row) = iter.next() else {
+                    break;
+                };
+                for other in others.iter().filter(|o| o.id == row.id) {
+                    hits += other.weight;
+                }
+            }
+      style: secondary
+      start: 115
+      end: 308
+  "fn loop_mutated_index_filter(rows: &[Row], others: &[Row]) -> usize {\n    let mut i = 0;\n    let mut hits = 0;\n    loop {\n        if i >= rows.len() {\n            break;\n        }\n        for other in others.iter().filter(|o| o.id == rows[i].id) {\n            hits += other.weight;\n        }\n        i += 1;\n    }\n    hits\n}\n":
+    labels:
+    - source: others.iter().filter(|o| o.id == rows[i].id)
+      style: primary
+      start: 201
+      end: 245
+    - source: |-
+        loop {
+                if i >= rows.len() {
+                    break;
+                }
+                for other in others.iter().filter(|o| o.id == rows[i].id) {
+                    hits += other.weight;
+                }
+                i += 1;
+            }
+      style: secondary
+      start: 115
+      end: 313
+  "fn loop_outer_manual_scan_return<'a>(rows: &[Row], others: &'a [Row]) -> Option<&'a Row> {\n    let mut i = 0;\n    loop {\n        if i >= rows.len() {\n            break;\n        }\n        for other in others {\n            if other.id == rows[i].id {\n                return Some(other);\n            }\n        }\n        i += 1;\n    }\n    None\n}\n":
+    labels:
+    - source: |-
+        for other in others {
+                    if other.id == rows[i].id {
+                        return Some(other);
+                    }
+                }
+      style: primary
+      start: 187
+      end: 308
+    - source: |-
+        loop {
+                if i >= rows.len() {
+                    break;
+                }
+                for other in others {
+                    if other.id == rows[i].id {
+                        return Some(other);
+                    }
+                }
+                i += 1;
+            }
+      style: secondary
+      start: 114
+      end: 330
+    - source: other.id == rows[i].id
+      style: secondary
+      start: 224
+      end: 246
+    - source: return Some(other)
+      style: secondary
+      start: 265
+      end: 283
+    - source: |-
+        if other.id == rows[i].id {
+                        return Some(other);
+                    }
+      style: secondary
+      start: 221
+      end: 298
+    - source: |-
+        {
+                    if other.id == rows[i].id {
+                        return Some(other);
+                    }
+                }
+      style: secondary
+      start: 207
+      end: 308
+  "fn manual_scan_break(rows: &[Row], others: &[Row]) -> bool {\n    let mut found = false;\n    for row in rows {\n        for other in others {\n            if other.id == row.id {\n                found = true;\n                break;\n            }\n        }\n    }\n    found\n}\n":
+    labels:
+    - source: |-
+        for other in others {
+                    if other.id == row.id {
+                        found = true;
+                        break;
+                    }
+                }
+      style: primary
+      start: 118
+      end: 252
+    - source: |-
+        for row in rows {
+                for other in others {
+                    if other.id == row.id {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+      style: secondary
+      start: 92
+      end: 258
+    - source: other.id == row.id
+      style: secondary
+      start: 155
+      end: 173
+    - source: break
+      style: secondary
+      start: 222
+      end: 227
+    - source: |-
+        if other.id == row.id {
+                        found = true;
+                        break;
+                    }
+      style: secondary
+      start: 152
+      end: 242
+    - source: |-
+        {
+                    if other.id == row.id {
+                        found = true;
+                        break;
+                    }
+                }
+      style: secondary
+      start: 138
+      end: 252
+  "fn manual_scan_continue_break(rows: &[Row], others: &[Row]) -> bool {\n    let mut found = false;\n    for row in rows {\n        for other in others {\n            if other.id != row.id {\n                continue;\n            }\n            found = true;\n            break;\n        }\n    }\n    found\n}\n":
+    labels:
+    - source: |-
+        for other in others {
+                    if other.id != row.id {
+                        continue;
+                    }
+                    found = true;
+                    break;
+                }
+      style: primary
+      start: 127
+      end: 279
+    - source: |-
+        for row in rows {
+                for other in others {
+                    if other.id != row.id {
+                        continue;
+                    }
+                    found = true;
+                    break;
+                }
+            }
+      style: secondary
+      start: 101
+      end: 285
+    - source: other.id != row.id
+      style: secondary
+      start: 164
+      end: 182
+    - source: continue
+      style: secondary
+      start: 201
+      end: 209
+    - source: |-
+        if other.id != row.id {
+                        continue;
+                    }
+      style: secondary
+      start: 161
+      end: 224
+    - source: break
+      style: secondary
+      start: 263
+      end: 268
+    - source: |-
+        {
+                    if other.id != row.id {
+                        continue;
+                    }
+                    found = true;
+                    break;
+                }
+      style: secondary
+      start: 147
+      end: 279
+  "fn manual_scan_return<'a>(rows: &[Row], others: &'a [Row]) -> Option<&'a Row> {\n    for row in rows {\n        for other in &others {\n            if other.id == row.id {\n                return Some(other);\n            }\n        }\n    }\n    None\n}\n":
+    labels:
+    - source: |-
+        for other in &others {
+                    if other.id == row.id {
+                        return Some(other);
+                    }
+                }
+      style: primary
+      start: 110
+      end: 228
+    - source: |-
+        for row in rows {
+                for other in &others {
+                    if other.id == row.id {
+                        return Some(other);
+                    }
+                }
+            }
+      style: secondary
+      start: 84
+      end: 234
+    - source: other.id == row.id
+      style: secondary
+      start: 148
+      end: 166
+    - source: return Some(other)
+      style: secondary
+      start: 185
+      end: 203
+    - source: |-
+        if other.id == row.id {
+                        return Some(other);
+                    }
+      style: secondary
+      start: 145
+      end: 218
+    - source: |-
+        {
+                    if other.id == row.id {
+                        return Some(other);
+                    }
+                }
+      style: secondary
+      start: 131
+      end: 228
+  "fn nested_outer_child_scan(groups: &[Group], queries: &[Query]) -> usize {\n    let mut hits = 0;\n    for g in groups {\n        for q in queries {\n            if g.items.iter().any(|x| x.id == q.id) {\n                hits += 1;\n            }\n        }\n    }\n    hits\n}\n":
+    labels:
+    - source: g.items.iter().any(|x| x.id == q.id)
+      style: primary
+      start: 161
+      end: 197
+    - source: |-
+        for q in queries {
+                    if g.items.iter().any(|x| x.id == q.id) {
+                        hits += 1;
+                    }
+                }
+      style: secondary
+      start: 127
+      end: 250
   "fn probe(rows: &[Row], others: &[Row]) {\n    for row in rows {\n        let _ = others.iter().find(|other| other.id == row.id);\n    }\n}\n":
     labels:
     - source: others.iter().find(|other| other.id == row.id)
@@ -75,3 +437,203 @@ snapshots:
       style: secondary
       start: 45
       end: 155
+  "fn probe_all_in_loop(rows: &[Row], others: &[Row]) {\n    let mut i = 0;\n    loop {\n        if i >= rows.len() {\n            break;\n        }\n        let _ = others.iter().all(|other| other.id != rows[i].id);\n        i += 1;\n    }\n}\n":
+    labels:
+    - source: others.iter().all(|other| other.id != rows[i].id)
+      style: primary
+      start: 157
+      end: 206
+    - source: |-
+        loop {
+                if i >= rows.len() {
+                    break;
+                }
+                let _ = others.iter().all(|other| other.id != rows[i].id);
+                i += 1;
+            }
+      style: secondary
+      start: 76
+      end: 229
+  "fn probe_any(rows: &[Row], others: &[Row]) {\n    for row in rows {\n        let _ = others.iter().any(|other| other.id == row.id);\n    }\n}\n":
+    labels:
+    - source: others.iter().any(|other| other.id == row.id)
+      style: primary
+      start: 83
+      end: 128
+    - source: |-
+        for row in rows {
+                let _ = others.iter().any(|other| other.id == row.id);
+            }
+      style: secondary
+      start: 49
+      end: 135
+  "fn probe_into_iter_all(rows: &[Row], others: Vec<Row>) {\n    for row in rows {\n        let _ = others.clone().into_iter().all(|other| other.id != row.id);\n    }\n}\n":
+    labels:
+    - source: others.clone().into_iter().all(|other| other.id != row.id)
+      style: primary
+      start: 95
+      end: 153
+    - source: |-
+        for row in rows {
+                let _ = others.clone().into_iter().all(|other| other.id != row.id);
+            }
+      style: secondary
+      start: 61
+      end: 160
+  "fn probe_into_iter_any(rows: &[Row], others: Vec<Row>) {\n    for row in rows {\n        let _ = others.clone().into_iter().any(|other| other.id == row.id);\n    }\n}\n":
+    labels:
+    - source: others.clone().into_iter().any(|other| other.id == row.id)
+      style: primary
+      start: 95
+      end: 153
+    - source: |-
+        for row in rows {
+                let _ = others.clone().into_iter().any(|other| other.id == row.id);
+            }
+      style: secondary
+      start: 61
+      end: 160
+  "fn probe_into_iter_find(rows: &[Row], others: Vec<Row>) {\n    for row in rows {\n        let _ = others.clone().into_iter().find(|other| other.id == row.id);\n    }\n}\n":
+    labels:
+    - source: others.clone().into_iter().find(|other| other.id == row.id)
+      style: primary
+      start: 96
+      end: 155
+    - source: |-
+        for row in rows {
+                let _ = others.clone().into_iter().find(|other| other.id == row.id);
+            }
+      style: secondary
+      start: 62
+      end: 162
+  "fn probe_into_iter_position(rows: &[Row], others: Vec<Row>) {\n    for row in rows {\n        let _ = others.clone().into_iter().position(|other| other.id == row.id);\n    }\n}\n":
+    labels:
+    - source: others.clone().into_iter().position(|other| other.id == row.id)
+      style: primary
+      start: 100
+      end: 163
+    - source: |-
+        for row in rows {
+                let _ = others.clone().into_iter().position(|other| other.id == row.id);
+            }
+      style: secondary
+      start: 66
+      end: 170
+  "fn probe_into_iter_rposition(rows: &[Row], others: Vec<Row>) {\n    for row in rows {\n        let _ = others.clone().into_iter().rposition(|other| other.id == row.id);\n    }\n}\n":
+    labels:
+    - source: others.clone().into_iter().rposition(|other| other.id == row.id)
+      style: primary
+      start: 101
+      end: 165
+    - source: |-
+        for row in rows {
+                let _ = others.clone().into_iter().rposition(|other| other.id == row.id);
+            }
+      style: secondary
+      start: 67
+      end: 172
+  "fn probe_rposition(rows: &[Row], others: &[Row]) {\n    for row in rows {\n        let _ = others.iter().rposition(|other| other.id == row.id);\n    }\n}\n":
+    labels:
+    - source: others.iter().rposition(|other| other.id == row.id)
+      style: primary
+      start: 89
+      end: 140
+    - source: |-
+        for row in rows {
+                let _ = others.iter().rposition(|other| other.id == row.id);
+            }
+      style: secondary
+      start: 55
+      end: 147
+  "fn while_outer_manual_scan_break(mut iter: std::slice::Iter<'_, Row>, others: &[Row]) {\n    while let Some(row) = iter.next() {\n        for other in others {\n            if other.id == row.id {\n                break;\n            }\n        }\n    }\n}\n":
+    labels:
+    - source: |-
+        for other in others {
+                    if other.id == row.id {
+                        break;
+                    }
+                }
+      style: primary
+      start: 136
+      end: 240
+    - source: |-
+        while let Some(row) = iter.next() {
+                for other in others {
+                    if other.id == row.id {
+                        break;
+                    }
+                }
+            }
+      style: secondary
+      start: 92
+      end: 246
+    - source: other.id == row.id
+      style: secondary
+      start: 173
+      end: 191
+    - source: break
+      style: secondary
+      start: 210
+      end: 215
+    - source: |-
+        if other.id == row.id {
+                        break;
+                    }
+      style: secondary
+      start: 170
+      end: 230
+    - source: |-
+        {
+                    if other.id == row.id {
+                        break;
+                    }
+                }
+      style: secondary
+      start: 156
+      end: 240
+  "impl Matcher {\n    fn manual_scan_self_field(&self, rows: &[Row]) {\n        for row in rows {\n            for other in self.others.iter() {\n                if other.id == row.id {\n                    break;\n                }\n            }\n        }\n    }\n}\n":
+    labels:
+    - source: |-
+        for other in self.others.iter() {
+                        if other.id == row.id {
+                            break;
+                        }
+                    }
+      style: primary
+      start: 106
+      end: 238
+    - source: |-
+        for row in rows {
+                    for other in self.others.iter() {
+                        if other.id == row.id {
+                            break;
+                        }
+                    }
+                }
+      style: secondary
+      start: 76
+      end: 248
+    - source: other.id == row.id
+      style: secondary
+      start: 159
+      end: 177
+    - source: break
+      style: secondary
+      start: 200
+      end: 205
+    - source: |-
+        if other.id == row.id {
+                            break;
+                        }
+      style: secondary
+      start: 156
+      end: 224
+    - source: |-
+        {
+                        if other.id == row.id {
+                            break;
+                        }
+                    }
+      style: secondary
+      start: 138
+      end: 238

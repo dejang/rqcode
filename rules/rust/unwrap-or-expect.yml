@@ -5,17 +5,43 @@ message: "Name the input that panics here, or propagate the error with context."
 metadata:
   skip_tests: true
 rule:
-  any:
-    - pattern: $E.unwrap()
-    - pattern: $E.expect($M)
-  not:
-    inside:
-      kind: mod_item
-      follows:
-        kind: attribute_item
-        has:
-          kind: attribute
-          regex: cfg\(test\)
+  all:
+    - any:
+        - pattern: $E.unwrap()
+        - pattern: $E.expect($M)
+    - not:
+        inside:
+          kind: mod_item
+          follows:
+            kind: attribute_item
+            has:
+              kind: attribute
+              regex: cfg\(test\)
+              stopBy: end
+            stopBy: end
           stopBy: end
-        stopBy: end
-      stopBy: end
+    - not:
+        inside:
+          kind: function_item
+          follows:
+            kind: attribute_item
+            has:
+              kind: attribute
+              regex: ^test$|::test$|::test\(|^rstest
+              stopBy: end
+            stopBy:
+              any:
+                - kind: function_item
+                - kind: struct_item
+                - kind: enum_item
+                - kind: union_item
+                - kind: trait_item
+                - kind: impl_item
+                - kind: mod_item
+                - kind: const_item
+                - kind: static_item
+                - kind: type_item
+                - kind: use_declaration
+                - kind: macro_definition
+                - kind: macro_invocation
+          stopBy: end

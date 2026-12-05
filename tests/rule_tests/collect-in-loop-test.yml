@@ -62,3 +62,12 @@ invalid:
             let _remaining = without_held_out(accepted, held_out);
         }
     }
+  - |
+    #[doc = "see crate::test for details"]
+    struct S;
+
+    fn probe(chunks: &[Chunk]) {
+        for chunk in chunks {
+            let _rows: Vec<Row> = chunk.rows.iter().copied().collect();
+        }
+    }

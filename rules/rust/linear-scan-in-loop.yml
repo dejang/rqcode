@@ -411,6 +411,31 @@ rule:
               stopBy: end
             stopBy: end
           stopBy: end
+    - not:
+        inside:
+          kind: function_item
+          follows:
+            kind: attribute_item
+            has:
+              kind: attribute
+              regex: ^test$|::test$|::test\(|^rstest
+              stopBy: end
+            stopBy:
+              any:
+                - kind: function_item
+                - kind: struct_item
+                - kind: enum_item
+                - kind: union_item
+                - kind: trait_item
+                - kind: impl_item
+                - kind: mod_item
+                - kind: const_item
+                - kind: static_item
+                - kind: type_item
+                - kind: use_declaration
+                - kind: macro_definition
+                - kind: macro_invocation
+          stopBy: end
     - any:
         - matches: direct-scan
         - matches: manual-scan-loop

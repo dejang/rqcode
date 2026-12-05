@@ -393,3 +393,19 @@ invalid:
             let _ = feature_dimension(names, query);
         }
     }
+  - |
+    #[doc = "see crate::test for details"]
+    struct S;
+
+    fn manual_scan_break(rows: &[Row], others: &[Row]) -> bool {
+        let mut found = false;
+        for row in rows {
+            for other in others {
+                if other.id == row.id {
+                    found = true;
+                    break;
+                }
+            }
+        }
+        found
+    }

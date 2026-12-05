@@ -24,3 +24,17 @@ invalid:
     fn probe() -> u32 {
         read().expect("the store is open")
     }
+  - |
+    #[doc = "see crate::test for details"]
+    struct S;
+
+    fn probe(value: Option<u32>) -> u32 {
+        value.unwrap()
+    }
+  - |
+    #[some::test]
+    const CONFIG: u32 = 0;
+
+    fn probe(value: Option<u32>) -> u32 {
+        value.expect("the store is open")
+    }
